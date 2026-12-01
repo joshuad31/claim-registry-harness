@@ -136,6 +136,10 @@ def assign_axes(ctx, questions: list[dict]) -> dict[str, dict]:
 # --------------------------------------------------------------------------- #
 
 def ensure_axis_folders(ctx: RunContext) -> None:
+    # Resolve every identity before creating anything: a duplicate/ambiguous map must not leave a
+    # partially migrated set of databases behind. axis_dir persists the recovered mapping.
+    from .runctx import reconcile_axis_folders
+    reconcile_axis_folders(ctx, ctx.frame)
     for sc in ctx.scopes():
         ensure_dir(sc.root)
     ensure_dir(ctx.axis_dir(SHARED_FOLDER))
@@ -433,14 +437,14 @@ def reconcile(ctx: RunContext) -> dict:
             "problems": problems}
 
 
-def cross_axis_match(ctx: RunContext) -> dict:
-    """After every axis has matched its own witnesses to its own units, ask of each axis whether the
-    other axes' witnesses bear on its units.  Results are SHARED records."""
+def cross_axis_match(ctx: RunContext, axis_ids: list[str] | None = None) -> dict:
+    """After every axis has matched its own witnesses to its own units, ask of each selected axis
+    whether the other axes' witnesses bear on its units.  Results are SHARED records."""
     from . import matching
     out: dict[str, dict] = {}
     if len(ctx.axis_ids()) < 2 or not cross_enabled(ctx):
         return out
-    for a in ctx.axis_ids():
+    for a in ctx.select_axes(axis_ids):
         cc = CrossContext(ctx, a)
         if not cc.load(*RELS["witnesses"]) or not cc.load(*RELS["units"], default=[]):
             continue

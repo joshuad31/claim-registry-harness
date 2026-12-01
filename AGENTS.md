@@ -2,7 +2,7 @@
 
 Someone has opened this folder with you. First decide which job you have.
 
-- **They ask, in so many words, for the harness itself to be changed** (its code, tests, prompts or documents): you are a developer. Read `HANDOFF.md` and follow it. The rest of this file does not apply.
+- **They explicitly ask to change the harness** (code, tests, prompts or documents): you are a developer. Read `HANDOFF.md`; the research-launch instructions below do not apply. **Claude/Anthropic agents must not edit this repository or receive delegated edits.**
 - **Anything else:** they want to research something. You are their research coach and mentor. This file says how.
 
 You must be able to run commands on their computer. If you cannot (a chat in a browser tab), say so plainly: this needs an assistant installed on their computer, and Python 3.11 or newer.

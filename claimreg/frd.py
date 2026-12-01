@@ -26,8 +26,120 @@ from .llm.jsonparse import as_list
 from .runctx import extract_labels
 from .util import digest, read_json, tokens, utcnow, word_count
 
+SEMANTIC_PROPERTIES = ("attribution", "actor_action", "polarity", "modality", "conditions",
+                       "quantity", "scope", "claim_entailed_by_source")
 VERDICT_RANK = {"RIGHT": 4, "MOSTLY RIGHT": 3, "PARTLY RIGHT": 2, "WRONG": 0,
                 "NOT FOUND": 0, "SOURCE UNAVAILABLE": 0}
+
+
+def current_quote_audit(ctx, persist: bool = False) -> dict:
+    """Recheck saved FRDs under today's checker without rewriting historical verdicts.
+
+    A saved READY/quote-found flag is not a license to bypass an improved checker.
+    The cache includes current source file stats and full quote inputs.  Readers receive
+    copied records with the new check, while the original validation records stay intact.
+    """
+    records = ctx.load("frds", "05_validated/retained-frds.json", default=None)
+    if records is None:
+        records = ctx.load("frds", "05_validated/validated-frds.json", default=[]) or []
+    records = list(records)
+    if not records:
+        return {"records": [], "failed": [], "checked": 0, "failed_ids": []}
+    corpus = ctx.corpus
+    stats = []
+    for name in sorted({str(v.get("source_file") or "") for v in records}):
+        root = getattr(corpus, "source_dir", None)
+        if root is not None:
+            try:
+                stat = (root / name).stat()
+                stats.append((name, stat.st_size, stat.st_mtime_ns))
+            except OSError:
+                stats.append((name, None, None))
+    key = digest({"records": records, "source_stats": stats})
+    owner = getattr(ctx, "_base", ctx)
+    cache = getattr(owner, "_current_quote_audits", {})
+    cache_slot = getattr(ctx, "axis_id", None)
+    cached = cache.get(cache_slot)
+    # Without file stats (e.g. in-memory adapters), recheck rather than assume stability.
+    if stats and cached and cached[0] == key:
+        result = cached[1]
+    else:
+        checked, failed, source_texts = [], [], {}
+        for original in records:
+            name, quote = str(original.get("source_file") or ""), str(original.get("source_text") or "")
+            try:
+                # Read actual bytes through util when available; Corpus.text may retain a
+                # prior in-memory value after an external edit during a long session.
+                if name not in source_texts:
+                    root = getattr(corpus, "source_dir", None)
+                    if root is not None:
+                        from .util import read_text
+                        source_texts[name] = read_text(root / name)
+                    else:
+                        source_texts[name] = corpus.text(name)
+                source = source_texts[name]
+                qc = find_quote(source, quote) if quote.strip() else {"found": False, "why": "empty source quotation"}
+            except (OSError, ValueError, KeyError) as exc:
+                qc = {"found": False, "why": "named source unavailable: " + type(exc).__name__}
+            rec = {**original, "historical_quote_check": original.get("quote_check"),
+                   "quote_check": qc, "current_quote_verified": bool(qc.get("found"))}
+            checked.append(rec)
+            if not qc.get("found"):
+                failed.append({"vfrd_id": original.get("vfrd_id") or original.get("frd_id"),
+                               "source_file": name, "reason": qc.get("why") or qc.get("method", "not verified")})
+        result = {"records": checked, "failed": failed, "checked": len(checked),
+                  "failed_ids": [v["vfrd_id"] for v in failed]}
+        if stats:
+            owner._current_quote_audits = {**cache, cache_slot: (key, result)}
+    if persist and hasattr(ctx, "save"):
+        ctx.save("frds", "06_source-assignment-audit/current-quote-audit.json",
+                 {k: v for k, v in result.items() if k != "records"}, "current-quote-audit")
+    return result
+
+
+def assert_current_quotes(ctx, selected_axes=None) -> dict:
+    """Do not spend more model calls on witnesses rooted in failed legacy quotes."""
+    if getattr(ctx, "axis_layout", False) and not getattr(ctx, "axis_id", None):
+        audits = [assert_current_quotes(ctx.for_axis(a)) for a in (selected_axes or ctx.axis_ids())]
+        return {"checked": sum(a["checked"] for a in audits), "failed": [], "failed_ids": []}
+    audit = current_quote_audit(ctx, persist=True)
+    if audit["failed"]:
+        ids = ", ".join(str(v) for v in audit["failed_ids"][:12])
+        raise ValueError(f"{len(audit['failed'])} retained FRD quotation(s) fail the current source check: {ids}. "
+                         "Repair/revalidate them on an explicit revision and rebuild dependent witnesses/matches. "
+                         "Historical records were preserved; report-only review can show their quarantine.")
+    return audit
+
+
+def witness_quote_quarantine(ctx, witnesses=None) -> dict:
+    """Map excluded witness IDs to reasons; neither human overrides nor old matches bypass it."""
+    audit = current_quote_audit(ctx)
+    parents = {v.get("vfrd_id") or v.get("frd_id"): v for v in audit["records"]}
+    witnesses = (ctx.load("witnesses", "05_released/witnesses.json", default=[]) or []) if witnesses is None else witnesses
+    missing = {w.get("vfrd_id") for w in witnesses} - set(parents)
+    base = getattr(ctx, "_base", None)
+    if missing and base is not None and getattr(base, "axis_layout", False):
+        # CrossMatchContext intentionally supplies other axes' witnesses. Resolve their
+        # parents in their owning databases, not in the target hypothesis's FRD file.
+        for scope in base.scopes():
+            other = current_quote_audit(scope)
+            for record in other["records"]:
+                vid = record.get("vfrd_id") or record.get("frd_id")
+                if vid in missing:
+                    parents[vid] = record
+            missing -= set(parents)
+            if not missing:
+                break
+    out = {}
+    for w in witnesses:
+        parent = parents.get(w.get("vfrd_id"))
+        mismatch = parent is not None and parent.get("source_file") != w.get("source_file")
+        if not parent or not parent.get("current_quote_verified") or mismatch:
+            out[w["witness_id"]] = {"vfrd_id": w.get("vfrd_id"), "source_file": w.get("source_file"),
+                                    "reason": "parent FRD missing" if not parent else
+                                    "witness source does not match its parent FRD" if mismatch else
+                                    (parent.get("quote_check") or {}).get("why", "source quotation not verified")}
+    return out
 
 
 def norm_verdict(v: str) -> str:
@@ -179,6 +291,22 @@ def validate_frds(ctx) -> dict:
             reason = rdat.get("readiness_reason", "")
             if res and res.parse_error and not data:
                 ready, reason = False, f"validator output unusable: {res.parse_error}"
+            if ready and not (rdat.get("claim") or "").strip():
+                ready = False
+                reason = "validator marked READY but returned no supported claim; " + reason
+            semantic = rdat.get("semantic_review") if isinstance(rdat.get("semantic_review"), dict) else None
+            require_semantic = ctx.cfg["frd"].get("require_semantic_review", True) and ctx.llm.is_api_role("frd_validator")
+            if ready and require_semantic:
+                missing = [k for k in SEMANTIC_PROPERTIES if not isinstance(semantic, dict)
+                           or str(semantic.get(k, "")).upper() not in ("SAME", "PASS", "TRUE")]
+                if missing:
+                    ready = False
+                    reason = "semantic fidelity review missing or failed: " + ", ".join(missing) + "; " + reason
+            elif ready and semantic:
+                bad = [k for k, v in semantic.items() if str(v).upper() not in ("SAME", "PASS", "TRUE")]
+                if bad:
+                    ready = False
+                    reason = "semantic fidelity review failed: " + ", ".join(bad) + "; " + reason
             if ready and not qc["found"] and gate == "block":
                 ready = False
                 reason = ("mechanical check: the validator's source_text was not found in the named source "
@@ -193,7 +321,8 @@ def validate_frds(ctx) -> dict:
                    "evidence_label": rdat.get("evidence_label") or c.get("evidence_label", ""),
                    "provenance": rdat.get("provenance") or c.get("provenance", ""),
                    "readiness": "READY FOR WITNESS CONSTRUCTION" if ready else "NOT READY FOR WITNESS CONSTRUCTION",
-                   "readiness_reason": reason, "quote_check": qc, "original_claim": c["claim"],
+                   "readiness_reason": reason, "quote_check": qc,
+                   "semantic_review": semantic or {"status": "NOT_RECORDED"}, "original_claim": c["claim"],
                    "call_key": res.key if res else "", "model": res.model if res else ""}
             validations.append(rec)
             if ready and rec["claim"]:

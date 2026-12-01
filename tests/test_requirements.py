@@ -164,6 +164,32 @@ class ViewTest(unittest.TestCase):
         h2 = self.view["hypotheses"]["H2"]
         self.assertIn("no finding-sized requirement", h2["complete_coverage"]["means"][0])
 
+    def test_or_slot_options_are_reported_against_each_leaf(self):
+        units = [unit("R1a", "REQUIRED_SUPPORT", "First alternative.", "First alternative.", slot_id="R1", slot_op="ANY_OF"),
+                 unit("R1b", "REQUIRED_SUPPORT", "Second alternative.", "Second alternative.", slot_id="R1", slot_op="ANY_OF")]
+        frame = {"axes": [{"axis_id": "A1", "hypotheses": [{"id": "H1", "title": "T",
+                    "statement": "First alternative. Second alternative."}]}]}
+        option = {"option_id": "o", "witnesses": ["W1"], "relation": "EQUIVALENT",
+                  "licensed_by": [{"leaf_unit_id": "H1-R1a", "relation": "EQUIVALENT"}]}
+        cov = {"H1": {"status": "COMPLETE", "required_units": ["R1"], "slots": {"R1": ["H1-R1a", "H1-R1b"]},
+                       "options": {"R1": [option]}, "sets": [{"set_id": "S", "witnesses": ["W1"]}]}}
+        view = build_view(frame, units, cov, {})["hypotheses"]["H1"]
+        self.assertEqual((view["coverage"]["required"], view["coverage"]["covered_directly"]), (1, 1))
+        self.assertEqual(view["units"][0]["coverage"]["witnesses"], ["W1"])
+        self.assertEqual(view["units"][1]["coverage"]["witnesses"], [])
+
+    def test_inactive_required_compilation_is_unknown_not_no_requirement(self):
+        units = [unit("R1", "REQUIRED_SUPPORT", "A required finding.", "A required finding.", active=False,
+                      inactive_reason="anchor failed", required_for_coverage=True)]
+        frame = {"axes": [{"axis_id": "A1", "hypotheses": [{"id": "H1", "title": "T",
+                    "statement": "A required finding."}]}]}
+        cov = {"H1": {"status": "NO_COMPLETE_COVERAGE", "compilation_unknown": ["H1-R1"],
+                       "options": {}, "sets": []}}
+        view = build_view(frame, units, cov, {})["hypotheses"]["H1"]
+        self.assertEqual(view["coverage"]["required"], 1)
+        self.assertIn("unresolved", " ".join(view["complete_coverage"]["means"]).lower())
+        self.assertIn("Unresolved requirements", render_view({"hypotheses": {"H1": view}}, frame))
+
     def test_diagnostics_are_shown(self):
         d = self.v["diagnostics"]
         self.assertEqual(d["required_units_without_an_option"], ["H1-R4"])

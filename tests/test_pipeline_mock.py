@@ -98,6 +98,37 @@ class PipelineMockTest(unittest.TestCase):
         v = verify_run(proj, "RUN-TEST")
         self.assertTrue(v["ok"], v["problems"])
 
+    def test_failed_model_call_marks_stage_and_outcome_partial(self):
+        from unittest import mock
+        from claimreg import pipeline
+        proj = make_project(self.tmp)
+        ctx = RunContext(proj, "RUN-PARTIAL", create=True, quiet=True)
+        self.assertEqual(run_pipeline(ctx, stop="frame")["status"], "complete")
+        original = pipeline.run_stage
+
+        def failed_stage(ctx, stage, selected_axes=None, errors_before=0):
+            ctx.llm.error_count += 1
+            return original(ctx, stage, selected_axes, errors_before)
+
+        with mock.patch.object(pipeline, "run_stage", failed_stage):
+            out = run_pipeline(RunContext(proj, "RUN-PARTIAL", quiet=True), only=["units"], force=["units"])
+        self.assertEqual(out["status"], "partial", out)
+        self.assertEqual(ctx.axis_stage_state("units", ["A1"])["A1"]["status"], "partial")
+
+    def test_matching_reuses_pairs_when_semantic_inputs_are_unchanged(self):
+        proj = make_project(self.tmp)
+        ctx = RunContext(proj, "RUN-REUSE", create=True, quiet=True)
+        self.assertEqual(run_pipeline(ctx, stop="match")["status"], "complete")
+        from claimreg.util import read_jsonl
+        log = ctx.p("control", "model-and-human-decisions", "llm-calls.jsonl")
+        before = sum(1 for c in read_jsonl(log) if c.get("status") == "ok")
+        out = run_pipeline(RunContext(proj, "RUN-REUSE", quiet=True), only=["match"], force=["match"])
+        self.assertEqual(out["status"], "complete", out)
+        after = sum(1 for c in read_jsonl(log) if c.get("status") == "ok")
+        self.assertEqual(before, after)
+        summary = ctx.load("matching", "03_match-records/summary.json")
+        self.assertGreater(summary["pairs_reused_by_semantic_input_key"], 0)
+
     def test_queue_roundtrip(self):
         from claimreg.llm.queue_tools import import_responses, list_pending, queue_dir
         proj = make_project(self.tmp, provider="queue")

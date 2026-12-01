@@ -34,7 +34,7 @@ You need Python 3.11 or newer, Google Chrome, a Google account for NotebookLM, a
 
 ```
 pip install playwright
-python cr.py selftest                 # about a minute, no network
+python cr.py selftest                 # offline regression suite; typically several minutes
 python cr.py demo                     # a complete offline run of a small synthetic corpus
 ```
 
@@ -66,6 +66,7 @@ Each axis of your header gets its **own database**: a folder `AXIS-A1__<name>` i
 | `10_REPORTS\CRUX-REPORT.md` | The run at a glance, the crux candidates, coverage of each hypothesis, limits |
 | `10_REPORTS\report.html` | Click any finding to see its claim, its word-for-word source quotation and the question that found it |
 | `10_REPORTS\EVIDENCE-PACKETS.md` | Per hypothesis: the controlling findings, the strongest objections and the gaps |
+| `10_REPORTS\READING-PACKET.md` | Start here for quotations: one recommended valid reading set per complete hypothesis, plus best-available partial support |
 
 `python cr.py funnel projects\MyTopic` shows where a run lost material and what limited it.
 
@@ -87,7 +88,7 @@ Each axis of your header gets its **own database**: a folder `AXIS-A1__<name>` i
 | `cr rescore` | Score a run's validated findings under the header as it reads now, or under another header; every frame tried is kept in `01_FRAME/FRAME-LADDER.md` |
 | `cr doctor` | Check Python, Chrome, the corpus, the header, the notebooks and each model key (`--fix` repairs model names) |
 | `cr quest` | Run the NotebookLM quest unattended, score it, and import it (`--then-run` continues into the report) |
-| `cr run` | Run or resume the evidence pipeline (`--from <stage>` redoes a stage and everything after it) |
+| `cr run` | Run or resume the evidence pipeline (`--from <stage>` redoes a stage and everything after it; `--axis A3` limits work to one axis) |
 | `cr funnel`, `cr status`, `cr verify` | Diagnose a run, show stage status, re-check a run's records |
 | `cr quest-score`, `cr import-quest` | Score or import a quest recorded another way |
 | `cr fork`, `cr diff`, `cr publish` | Fork a run with declared changes, compare runs, write a hashed release |

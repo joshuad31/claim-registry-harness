@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import shutil
 import sys
@@ -116,9 +117,15 @@ def cmd_run(a) -> int:
     if not _frame_gate(a.project, "run"):
         return 2
     ctx = RunContext(a.project, a.run, create=True)
+    try:
+        ctx.select_axes(a.axis)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"cr run: {e}", file=sys.stderr)
+        return 2
     out = run_pipeline(ctx, start=a.from_stage, stop=a.to_stage,
                        only=a.only.split(",") if a.only else None,
-                       force=a.force.split(",") if a.force else None, release=getattr(a, "release", False))
+                       force=a.force.split(",") if a.force else None, release=getattr(a, "release", False),
+                       axis=getattr(a, "axis", None))
     _print(out)
     if out["status"] == "halted":
         print(f"\nHalted for your decision after {out['gate']}. Read {ctx.run_dir / out['read']}\n"
@@ -423,7 +430,13 @@ def cmd_selftest(a) -> int:
     import unittest
     here = Path(__file__).resolve().parent.parent / "tests"
     suite = unittest.defaultTestLoader.discover(str(here))
-    r = unittest.TextTestRunner(verbosity=1).run(suite)
+    # Use a result that doesn't write to the test stream to avoid hanging on shortDescription
+    class QuietResult(unittest.TextTestResult):
+        def getDescription(self, test):
+            return str(test)
+    buf = io.StringIO()
+    r = unittest.TextTestRunner(stream=buf, verbosity=1, resultclass=QuietResult).run(suite)
+    print(buf.getvalue())
     return 0 if r.wasSuccessful() else 1
 
 
@@ -493,6 +506,7 @@ def main(argv=None) -> int:
     s.add_argument("--to", dest="to_stage")
     s.add_argument("--only")
     s.add_argument("--force")
+    s.add_argument("--axis", help="run per-axis stages for this stable axis ID only (for example A1)")
     s.add_argument("--continue", dest="release", action="store_true",
                    help="release the run past the researcher's stop (pipeline.stop_after) and run the later stages")
     s.set_defaults(fn=cmd_run)

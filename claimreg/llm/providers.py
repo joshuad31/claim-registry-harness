@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from ..util import ensure_dir, read_json, read_text, utcnow, write_json
+from ..util import canonical_json, ensure_dir, read_json, read_text, sha256_text, utcnow, write_json
 from .base import LLMRequest, LLMResponse, Pending, ProviderError
 
 
@@ -88,6 +88,56 @@ class BaseProvider:
     def identity(self) -> str:
         return f"{self.kind}:{self.model}"
 
+    def generation_request(self, req: LLMRequest) -> tuple[str, dict]:
+        """The effective endpoint and generation body, shared by HTTP and cache keys.
+
+        Authentication headers, credentials, prices and transport timeouts are not
+        generation inputs. Keep this separate from the descriptive model identity.
+        """
+        if self.kind == "anthropic":
+            base = self.cfg.get("base_url", "https://api.anthropic.com/v1").rstrip("/")
+            body = {"model": self.model,
+                    "max_tokens": int(req.max_output_tokens or self.cfg.get("max_output_tokens", 8000)),
+                    "system": req.system, "messages": [{"role": "user", "content": req.user}]}
+            temp = req.temperature if req.temperature is not None else self.cfg.get("temperature")
+            if temp is not None:
+                body["temperature"] = float(temp)
+            return base + "/messages", body
+        base = self.cfg.get("base_url", "https://api.openai.com/v1").rstrip("/")
+        body = {"model": self.model, "messages": [{"role": "system", "content": req.system},
+                                                  {"role": "user", "content": req.user}]}
+        mot = req.max_output_tokens or self.cfg.get("max_output_tokens")
+        if mot:
+            param = self.cfg.get("max_tokens_param") or (
+                "max_completion_tokens" if "api.openai.com" in base else "max_tokens")
+            body[param] = int(mot)
+        temp = req.temperature if req.temperature is not None else self.cfg.get("temperature")
+        if temp is not None:
+            body["temperature"] = float(temp)
+        if req.expect_json and self.cfg.get("json_mode"):
+            body["response_format"] = {"type": "json_object"}
+        body.update(self.cfg.get("extra_body") or {})
+        body.update(req.extra_body or {})
+        return base + "/chat/completions", body
+
+    def cache_identity(self, req: LLMRequest) -> str:
+        """Secret-free effective-generation identity for live API cache entries.
+
+        Only the digest is stored or logged; even an endpoint containing credentials
+        cannot expose them through the identity. Non-API queues and deterministic
+        engines retain their existing, fully request-defined cache protocol.
+        """
+        if self.kind not in ("openai", "anthropic"):
+            return self.identity
+        url, body = self.generation_request(req)
+        contract = {"endpoint": url, "body": body}
+        if self.kind == "anthropic":
+            contract["api_version"] = self.cfg.get("api_version", "2023-06-01")
+        return self.identity + ":generation-v2:" + sha256_text(canonical_json(contract))
+
+    def cache_key(self, req: LLMRequest) -> str:
+        return req.key(self.cache_identity(req))
+
     def complete(self, req: LLMRequest, key: str) -> LLMResponse:  # pragma: no cover
         raise NotImplementedError
 
@@ -104,27 +154,7 @@ class OpenAICompatible(BaseProvider):
     kind = "openai"
 
     def complete(self, req: LLMRequest, key: str) -> LLMResponse:
-        base = self.cfg.get("base_url", "https://api.openai.com/v1").rstrip("/")
-        url = base + "/chat/completions"
-        body: dict = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": req.system},
-                {"role": "user", "content": req.user},
-            ],
-        }
-        mot = req.max_output_tokens or self.cfg.get("max_output_tokens")
-        if mot:
-            param = self.cfg.get("max_tokens_param") or (
-                "max_completion_tokens" if "api.openai.com" in base else "max_tokens")
-            body[param] = int(mot)
-        temp = req.temperature if req.temperature is not None else self.cfg.get("temperature")
-        if temp is not None:
-            body["temperature"] = float(temp)
-        if req.expect_json and self.cfg.get("json_mode"):
-            body["response_format"] = {"type": "json_object"}
-        for k, v in (self.cfg.get("extra_body") or {}).items():
-            body[k] = v
+        url, body = self.generation_request(req)
         headers = {"Authorization": f"Bearer {_api_key(self.cfg)}"}
         for k, v in (self.cfg.get("extra_headers") or {}).items():
             headers[k] = v
@@ -156,17 +186,7 @@ class Anthropic(BaseProvider):
     kind = "anthropic"
 
     def complete(self, req: LLMRequest, key: str) -> LLMResponse:
-        base = self.cfg.get("base_url", "https://api.anthropic.com/v1").rstrip("/")
-        url = base + "/messages"
-        body: dict = {
-            "model": self.model,
-            "max_tokens": int(req.max_output_tokens or self.cfg.get("max_output_tokens", 8000)),
-            "system": req.system,
-            "messages": [{"role": "user", "content": req.user}],
-        }
-        temp = req.temperature if req.temperature is not None else self.cfg.get("temperature")
-        if temp is not None:
-            body["temperature"] = float(temp)
+        url, body = self.generation_request(req)
         headers = {"x-api-key": _api_key(self.cfg),
                    "anthropic-version": self.cfg.get("api_version", "2023-06-01")}
         started = utcnow()

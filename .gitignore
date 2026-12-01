@@ -25,6 +25,7 @@ projects/PTX/*.zip
 Thumbs.db
 desktop.ini
 .DS_Store
+._*
 
 # NotebookLM driver: the Chrome profile holds signed-in Google session cookies.
 # Never commit it.

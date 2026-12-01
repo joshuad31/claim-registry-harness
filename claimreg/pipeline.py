@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import traceback
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from .config import resolve_path
 from .corpus import current_manifest, ingest
 from .llm.base import BudgetExceeded, LLMRequest, Pending, ProviderError
 from .llm.queue_tools import export_batches, queue_dir, queue_status
-from .runctx import RUN_FOLDERS, SHARED_FOLDER, RunContext
+from .runctx import RUN_FOLDERS, SHARED_FOLDER, RunContext, reconcile_axis_folders
 from .util import atomic_write_text, read_json, read_text, utcnow, write_json
 
 
@@ -101,11 +102,14 @@ def stage_frame(ctx: RunContext) -> dict:
         src = ctx.project_dir / "01_FRAME" / name
         if signed and src.exists():
             shutil.copyfile(src, fdir / name)
+    if ctx.axis_layout:
+        frame = {**frame, "axis_folders": reconcile_axis_folders(ctx, frame)}
     write_json(fdir / "frame.json", frame)
     ctx._frame = frame
     man = current_manifest(ctx.project_dir)
     ctx.freeze_run_config(frame.get("header_sha256", ""), man["manifest_id"] if man else "",
-                          {"approval": {ax["axis_id"]: ax.get("approval") for ax in frame["axes"]},
+                          {"axis_folders": frame.get("axis_folders", {}),
+                           "approval": {ax["axis_id"]: ax.get("approval") for ax in frame["axes"]},
                            "approval_note": ctx.cfg["frame"].get("approval_note", ""),
                            "frame_accepted": signed, "frame_acceptance": signed_why})
     return {"axes": len(frame["axes"]), "hypotheses": sum(len(a["hypotheses"]) for a in frame["axes"]),
@@ -213,9 +217,165 @@ def gate_state(ctx: RunContext) -> dict | None:
             "continue_with": f'cr run "{ctx.project_dir}" --run {ctx.run_id} --continue'}
 
 
-def run_stage(ctx: RunContext, st: Stage) -> dict:
-    """Run one stage: once for an old-layout run, or once per axis database."""
-    if not ctx.axis_layout or (st.name not in PER_AXIS_STAGES | SHARED_STAGES and st.name != "quest"):
+# Actual input edges, rather than "everything later": unrelated work does not stale a report,
+# and a read-only assessment does not invalidate the report.
+STAGE_DEPENDENCIES = {
+    "units": {"frame"}, "quest": {"frame", "units"}, "frd_generate": {"quest"},
+    "frd_validate": {"frd_generate"}, "frd_retain": {"frd_validate"},
+    "frd_assess": {"frd_retain"},
+    "language": {"frd_retain"}, "witnesses": {"frd_retain", "language"},
+    "transcode": {"witnesses", "units", "language"}, "qualify": set(), "match": {"transcode", "qualify"},
+    "joint": {"match"}, "coverage": {"joint"}, "crux": {"coverage", "joint"},
+    "assess": {"witnesses", "coverage", "crux"}, "report": {"assess", "coverage", "crux"},
+}
+# From matching onward one axis's evidence can bear on every other axis's units. These stages
+# therefore depend on the corresponding stages of the other axes, not just on themselves.
+CROSS_AXIS_STAGES = {"match", "joint", "coverage", "crux", "assess", "report"}
+CROSS_AXIS_SOURCES = CROSS_AXIS_STAGES | {"frd_validate", "frd_retain", "witnesses", "transcode"}
+
+
+def stale_prerequisites(ctx: RunContext, stage: str = "report",
+                        selected_axes: list[str] | None = None) -> list[dict]:
+    """Saved input stages that are explicitly stale or incomplete, including transitive inputs.
+
+    Missing legacy stage records are not invented as failures. The helper is read-only and is
+    shared with deterministic report rendering, so inspection cannot clear stale upstream state.
+    """
+    dependencies = set(STAGE_DEPENDENCIES.get(stage, set()))
+    while True:
+        expanded = dependencies | {p for n in dependencies for p in STAGE_DEPENDENCIES.get(n, set())}
+        if expanded == dependencies:
+            break
+        dependencies = expanded
+    if not dependencies:
+        return []
+    base = getattr(ctx, "_base", ctx)
+    own_axis = getattr(ctx, "axis_id", None)
+    selected = selected_axes or ([own_axis] if own_axis and own_axis != SHARED_FOLDER else None)
+    state = base.stage_state()
+    blocked = []
+    incomplete = {"error", "budget", "partial", "waiting", "running"}
+    for name in STAGE_NAMES:
+        if name not in dependencies:
+            continue
+        record = state.get(name, {})
+        if not record:
+            continue
+        if base.axis_layout and name in PER_AXIS_STAGES:
+            from . import axes
+            # Foreign witness text/parent FRDs can enter this axis's matching. Another axis's
+            # own matching/coverage/crux output is not an input to this axis's theory, however.
+            cross = (stage in CROSS_AXIS_STAGES
+                     and name in {"frd_validate", "frd_retain", "witnesses", "transcode"}
+                     and axes.cross_enabled(base))
+            ids = base.axis_ids() if cross or stage in SHARED_STAGES or stage == "frd_assess" else (selected or base.axis_ids())
+            records = base.axis_stage_state(name, ids)
+        else:
+            records = {None: record}
+        for axis_id, rec in records.items():
+            if rec.get("stale") or rec.get("status") in incomplete:
+                blocked.append({"stage": name, "axis": axis_id, "status": rec.get("status"),
+                                "stale": rec.get("stale")})
+    return blocked
+
+
+def _prerequisite_rerun(ctx, blockers, selected_axes=None):
+    stage = blockers[0]["stage"]
+    command = f'cr run "{ctx.project_dir}" --run {ctx.run_id} --from {stage}'
+    affected = {b["axis"] for b in blockers}
+    if selected_axes and None not in affected and affected <= set(selected_axes):
+        command += " --axis " + ",".join(selected_axes)
+    return command
+
+
+_REPORT_STALE_PREFIX = "> **STALE** — upstream work changed. Do not rely on this report until it is regenerated.\n\n"
+
+
+def _strip_stale_label(text: str) -> str:
+    return text[len(_REPORT_STALE_PREFIX):] if text.startswith(_REPORT_STALE_PREFIX) else text
+
+
+def _label_stale_reports(ctx: RunContext) -> None:
+    """Put the stale warning on the analyst-facing files themselves, not just stage-state.json."""
+    try:
+        scopes = ctx.scopes() if ctx.axis_layout else [ctx]
+    except FileNotFoundError:
+        return  # a new run has no frozen frame or axis folders yet
+    report_state = ctx.stage_state().get("report", {})
+    for sc in scopes:
+        per = (report_state.get("axes") or {}).get(getattr(sc, "axis_id", None), report_state)
+        stale = per.get("stale")
+        md = sc.p("reports", "CRUX-REPORT.md")
+        if md.exists():
+            text = _strip_stale_label(read_text(md))
+            atomic_write_text(md, (_REPORT_STALE_PREFIX if stale else "") + text)
+        page = sc.p("reports", "report.html")
+        if page.exists():
+            text = read_text(page)
+            text = re.sub(r"<!-- CLAIMREGISTRY-STALE-BEGIN -->.*?<!-- CLAIMREGISTRY-STALE-END -->\n?", "",
+                          text, flags=re.S)
+            if stale:
+                note = "<!-- CLAIMREGISTRY-STALE-BEGIN -->"
+                note += _REPORT_STALE_PREFIX.replace("> **STALE**", "**STALE**")
+                note += "<!-- CLAIMREGISTRY-STALE-END -->\n"
+                pos = text.lower().find("<body")
+                pos = text.find(">", pos) + 1 if pos >= 0 else 0
+                text = text[:pos] + "\n" + note + text[pos:]
+            atomic_write_text(page, text)
+
+
+def invalidate_downstream(ctx: RunContext, stage: str, axis_id: str | None = None) -> list[str]:
+    """Mark finished dependants stale without deleting or pretending to rerun their records.
+
+    Returns qualified names (``A1/report``) for logging. The changed axis and any axis that reads
+    its cross-axis evidence are invalidated; unrelated axes keep their done/stale state.
+    """
+    from . import axes
+    changed = {stage}
+    while True:
+        more = {n for n, deps in STAGE_DEPENDENCIES.items() if deps & changed} - changed
+        if not more:
+            break
+        changed.update(more)
+    stale = ctx.stage_state()
+    why = f"{axis_id}/{stage}" if axis_id else stage
+    marked = []
+    for name in STAGE_NAMES:
+        if name == stage or name not in changed or name in READ_ONLY_STAGES:
+            continue
+        rec = stale.get(name, {})
+        if not rec:
+            continue                       # a new run has no downstream output (or frozen axes) yet
+        targets = []
+        if name in PER_AXIS_STAGES and ctx.axis_layout:
+            per = rec.get("axes") or {a: dict(rec) for a in ctx.axis_ids()}
+            for a, ar in per.items():
+                cross = (axes.cross_enabled(ctx) and a != axis_id and name in CROSS_AXIS_STAGES
+                         and stage in CROSS_AXIS_SOURCES)
+                if ar.get("status") == "done" and (axis_id is None or a == axis_id or cross):
+                    targets.append((a, ar))
+        elif axis_id is None and rec.get("status") == "done":
+            targets.append((None, rec))
+        for a, ar in targets:
+            earlier = (ar.get("stale") or {}).get("because", [])
+            ar["stale"] = {"since": utcnow(), "because": sorted(set(earlier) | {why})}
+            marked.append(f"{a}/{name}" if a else name)
+        if targets:
+            rec["updated"] = utcnow()
+            if name in PER_AXIS_STAGES and ctx.axis_layout:
+                rec["stale"] = {"since": utcnow(), "because": [why]}
+    if marked:
+        write_json(ctx.p("control", "stage-state.json"), stale)
+        ctx.log(f"== upstream work changed ({why}); stale: {', '.join(marked)}")
+        _label_stale_reports(ctx)
+    return marked
+
+
+def run_stage(ctx: RunContext, st: Stage, selected_axes: list[str] | None = None,
+              errors_before: int = 0) -> dict:
+    """Run one stage for the selected stable axis IDs, retaining independent axes' status."""
+    selected = ctx.select_axes(selected_axes)
+    if not ctx.axis_layout or st.name not in PER_AXIS_STAGES | SHARED_STAGES | {"quest"}:
         return st.func(ctx)
     from . import axes
     axes.ensure_axis_folders(ctx)
@@ -229,12 +389,30 @@ def run_stage(ctx: RunContext, st: Stage) -> dict:
         return {**out, "by_axis": axes.partition_discovery(ctx)}
     use_shared = st.name in MERGE_SHARED_STAGES and axes.cross_enabled(ctx) and len(ctx.axis_ids()) > 1
     per: dict = {}
-    for sc in ctx.scopes():
+    for a in selected:
+        sc = ctx.for_axis(a)
         sc.merge_shared = use_shared
-        ctx.log(f"   [{sc.axis_id}] {st.name}")
-        per[sc.axis_id] = st.func(sc) or {}
+        ctx.log(f"   [{a}] {st.name}")
+        ctx.set_stage(st.name, "running", axis_id=a)
+        try:
+            result = st.func(sc) or {}
+        except Pending:
+            ctx.set_stage(st.name, "waiting", axis_id=a)
+            raise
+        except BudgetExceeded:
+            ctx.set_stage(st.name, "budget", axis_id=a)
+            raise
+        except Exception:
+            ctx.set_stage(st.name, "error", axis_id=a)
+            raise
+        failed_here = ctx.llm.error_count - errors_before
+        if failed_here:
+            result = {**result, "failed_model_calls": failed_here}
+        per[a] = result
+        ctx.set_stage(st.name, "partial" if failed_here else "done", result, axis_id=a)
+        errors_before = ctx.llm.error_count
     if st.name == "match":
-        shared = axes.cross_axis_match(ctx)
+        shared = axes.cross_axis_match(ctx, selected)
         if shared:
             per[SHARED_FOLDER] = shared
     if st.name == "match" or use_shared:
@@ -307,30 +485,41 @@ def mark_stale(ctx: RunContext, changes: dict) -> list[str]:
         return []
     st = ctx.stage_state()
     marked = []
+    redo = None
     for name in STAGE_NAMES[first:]:
         rec = st.get(name)
-        if isinstance(rec, dict) and rec.get("status") == "done":
-            earlier = (rec.get("stale") or {}).get("because", [])
-            rec["stale"] = {"since": utcnow(), "because": sorted(set(earlier) | set(why))}
-            marked.append(name)
+        if not isinstance(rec, dict):
+            continue
+        targets = list((rec.get("axes") or {}).items()) if name in PER_AXIS_STAGES and ctx.axis_layout else [(None, rec)]
+        found = []
+        for a, ar in targets:
+            if ar.get("status") == "done":
+                earlier = (ar.get("stale") or {}).get("because", [])
+                ar["stale"] = {"since": utcnow(), "because": sorted(set(earlier) | set(why))}
+                found.append(f"{a}/{name}" if a else name)
+        if found:
+            redo = redo or name
+            rec["stale"] = {"since": utcnow(), "because": sorted(set(why))}
+            marked.extend(found)
     if marked:
         write_json(ctx.p("control", "stage-state.json"), st)
+        _label_stale_reports(ctx)
         ctx.log(f"== settings changed after these stages ran: {', '.join(why)}. Stale: {', '.join(marked)}. "
                 f"Their records still use the earlier values. To redo them: "
-                f'cr run "{ctx.project_dir}" --run {ctx.run_id} --from {marked[0]}')
+                f'cr run "{ctx.project_dir}" --run {ctx.run_id} --from {redo}')
     return marked
 
 
 def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = None,
                  only: list[str] | None = None, force: list[str] | None = None,
-                 release: bool = False) -> dict:
+                 release: bool = False, axis: str | list[str] | None = None) -> dict:
     force = set(force or [])
+    selected_axes = ctx.select_axes(axis)
     gate = (ctx.cfg.get("pipeline", {}) or {}).get("stop_after") or ""
     from . import coach
     if release:
         coach.release(ctx)
     if release and gate in STAGE_NAMES and ctx.stage_state().get(gate, {}).get("status") == "done":
-        from .util import utcnow, write_json
         if not release_path(ctx, gate).exists():
             write_json(release_path(ctx, gate), {"gate": gate, "released": utcnow(), "by": "cr run --continue",
                                                  "meaning": "the researcher read the results and asked for the later stages"})
@@ -346,12 +535,21 @@ def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = N
     # "--from X" means: redo X and everything after it (imported stages stay imported, and the
     # stages after them are redone)
     dirty = False
+    dirty_axes: set[str] = set()
     if start and state.get(start, {}).get("status") != "imported":
         force.add(start)
     elif start:
         dirty = True
+        dirty_axes = set(selected_axes)
     outcome = {"status": "complete", "ran": [], "skipped": []}
+    if axis is not None:
+        outcome["axes"] = selected_axes
     for st in STAGES[i0:i1 + 1]:
+        if axis is None and ctx.axis_layout:
+            try:
+                selected_axes = ctx.axis_ids()   # the frame may have been frozen earlier in this loop
+            except FileNotFoundError:
+                pass
         if only and st.name not in only:
             continue
         halt = gate_state(ctx) if gated and gate in STAGE_NAMES and STAGE_NAMES.index(st.name) > STAGE_NAMES.index(gate) else None
@@ -362,12 +560,52 @@ def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = N
             safe_navigation(ctx)
             break
         prev = state.get(st.name, {})
-        if prev.get("status") in ("done", "imported") and not dirty and st.name not in force:
-            outcome["skipped"].append(st.name)
-            continue
-        if prev.get("status") == "imported" and st.name not in force:
-            outcome["skipped"].append(st.name)
-            continue
+        per_axis = ctx.axis_layout and st.name in PER_AXIS_STAGES
+        skipped_assessment = (st.name in {"frd_assess", "assess"}
+                              and not (ctx.cfg.get(st.name) or {}).get("enabled", True))
+        prerequisites = stale_prerequisites(ctx, st.name, selected_axes)
+        if prerequisites and st.name != "report" and not skipped_assessment:
+            for blocker in prerequisites:
+                invalidate_downstream(ctx, blocker["stage"], blocker["axis"])
+            command = _prerequisite_rerun(ctx, prerequisites, selected_axes if axis is not None else None)
+            outcome.update(status="stale", stage=st.name, stale_prerequisites=prerequisites,
+                           rerun_command=command,
+                           message="Required upstream work is stale or incomplete. No calls were started for this stage; rerun its prerequisites first.")
+            ctx.log(f"== stale prerequisites block {st.name}; choose an upstream rerun: {command}")
+            break
+        if per_axis:
+            records = ctx.axis_stage_state(st.name, selected_axes)
+            stale = [a for a, r in records.items() if r.get("stale")
+                     and a not in dirty_axes and st.name not in force]
+            done = {a for a, r in records.items()
+                    if r.get("status") in ("done", "imported")}
+            todo = [a for a in selected_axes if a not in done or a in dirty_axes or st.name in force]
+            if stale:
+                command = f'cr run "{ctx.project_dir}" --run {ctx.run_id} --from {st.name}'
+                if axis is not None:
+                    command += " --axis " + ",".join(selected_axes)
+                outcome.update(status="stale", stage=st.name, stale_axes=stale,
+                               rerun_command=command,
+                               message="Saved outputs are stale. No model calls were started for this stage; explicitly choose a rerun.")
+                ctx.log(f"== stale outputs for {st.name} ({', '.join(stale)}); choose a rerun: {command}")
+                break
+            if not todo:
+                outcome["skipped"].append(st.name)
+                continue
+        else:
+            if prev.get("stale") and not dirty and st.name not in force:
+                command = f'cr run "{ctx.project_dir}" --run {ctx.run_id} --from {st.name}'
+                outcome.update(status="stale", stage=st.name, rerun_command=command,
+                               message="Saved outputs are stale. No model calls were started for this stage; explicitly choose a rerun.")
+                ctx.log(f"== stale outputs for {st.name}; choose a rerun: {command}")
+                break
+            if prev.get("status") in ("done", "imported") and not dirty and st.name not in force:
+                outcome["skipped"].append(st.name)
+                continue
+            if prev.get("status") == "imported" and st.name not in force:
+                outcome["skipped"].append(st.name)
+                continue
+            todo = []
         # the coach's checkpoints: after the quest, and after the findings are validated
         hold = coach.hold_before(ctx, st.name) if not start and not only else None
         if hold:
@@ -377,15 +615,39 @@ def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = N
             safe_navigation(ctx)
             break
         ctx.log(f"== stage {st.name}: {st.title}")
-        # redo from scratch unless this is a resume (waiting for answers, interrupted, failed, partial)
-        if st.reset and prev.get("status") in (None, "not started", "done"):
-            moved = st.reset(ctx)
-            if moved:
-                ctx.log(f"   {st.name}: earlier state moved to 99_superseded ({', '.join(moved)})")
+        # Invalidate before any reset, write or model call: a failed attempt may have already
+        # changed inputs. Old downstream reports remain visibly stale until replaced successfully.
+        for changed_axis in (todo if per_axis else [None]):
+            invalidate_downstream(ctx, st.name, changed_axis)
         ctx.set_stage(st.name, "running")
         errors_before = ctx.llm.error_count
         try:
-            summary = run_stage(ctx, st)
+            if not skipped_assessment and st.name in {
+                    "frd_assess", "language", "witnesses", "transcode", "qualify", "match",
+                    "joint", "coverage", "crux", "assess"}:
+                from .frd import assert_current_quotes
+                def check_quotes(scope):
+                    try:
+                        assert_current_quotes(scope)
+                    except (ValueError, FileNotFoundError):
+                        # Even a read-only preliminary assessment can discover that old
+                        # downstream records rest on quotations the current checker rejects.
+                        invalidate_downstream(ctx, "frd_validate", getattr(scope, "axis_id", None))
+                        raise
+                if ctx.axis_layout:
+                    from . import axes
+                    all_inputs = (st.name == "frd_assess" or st.name in SHARED_STAGES
+                                  or (st.name in CROSS_AXIS_STAGES and axes.cross_enabled(ctx)))
+                    for a in (ctx.axis_ids() if all_inputs else (todo or selected_axes)):
+                        check_quotes(ctx.for_axis(a))
+                else:
+                    check_quotes(ctx)
+            # redo from scratch unless resuming waiting/interrupted/partial work
+            if st.reset and prev.get("status") in (None, "not started", "done"):
+                moved = st.reset(ctx)
+                if moved:
+                    ctx.log(f"   {st.name}: earlier state moved to 99_superseded ({', '.join(moved)})")
+            summary = run_stage(ctx, st, todo if per_axis else selected_axes, errors_before)
         except Pending as p:
             qd = queue_dir(ctx.project_dir, ctx.cfg["providers"].get("queue", {}).get("dir", "queue"))
             bs = ctx.cfg.get("queue_batch_size", 8)
@@ -420,7 +682,12 @@ def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = N
             ctx.set_stage(st.name, "partial", summary)
             ctx.log(f"   {st.name}: {summary}  [PARTIAL: {failed} model call(s) failed; run again to retry]")
             outcome.setdefault("partial", []).append(st.name)
+            outcome.update(status="partial", stage=st.name)
         else:
+            if per_axis:
+                summary = {**prev.get("summary", {}), **(summary or {})}
+                summary.pop("error", None)
+                summary.pop("trace", None)
             ctx.set_stage(st.name, "done", summary)
             ctx.log(f"   {st.name}: {summary}")
             if st.name in ("frd_assess", "assess"):
@@ -428,9 +695,37 @@ def run_pipeline(ctx: RunContext, start: str | None = None, stop: str | None = N
                     coach.checkpoint(ctx, 2) if st.name == "frd_assess" else coach.record_final(ctx)
                 except Exception as e:  # noqa: BLE001 - the coach never fails a stage
                     ctx.log(f"   the coach's record after {st.name} could not be made ({type(e).__name__}: {e})")
+        if st.name == "report":
+            # A deterministic inspection can render historical records, but rendering does not
+            # repair stale coverage/crux/assessment inputs or make that report current.
+            pending = stale_prerequisites(ctx, "report", todo or selected_axes)
+            if pending:
+                records = ctx.stage_state()
+                report = records.get("report", {})
+                for a in (todo if per_axis else [None]):
+                    inputs = stale_prerequisites(ctx, "report", [a] if a else None)
+                    if not inputs:
+                        continue
+                    rec = (report.get("axes") or {}).get(a, report) if a else report
+                    rec["stale"] = {"since": utcnow(), "inspection_only": True,
+                                    "because": [f"{p['axis'] + '/' if p['axis'] else ''}{p['stage']} is stale or incomplete"
+                                                for p in inputs]}
+                report["stale"] = {"since": utcnow(), "inspection_only": True,
+                                   "because": [f"{p['axis'] + '/' if p['axis'] else ''}{p['stage']} is stale or incomplete"
+                                               for p in pending]}
+                records["report"] = report
+                write_json(ctx.p("control", "stage-state.json"), records)
+                outcome.update(status="stale", stage="report", inspection_only=True,
+                               stale_prerequisites=pending,
+                               rerun_command=_prerequisite_rerun(ctx, pending, selected_axes if axis is not None else None),
+                               message="Rendered historical inspection only. Upstream work is stale or incomplete; no current assessment is claimed.")
+            _label_stale_reports(ctx)       # remove the banner from reports just regenerated
         if st.name not in READ_ONLY_STAGES:
             dirty = True
+            dirty_axes.update(todo if per_axis else selected_axes)
         outcome["ran"].append(st.name)
+        if outcome["status"] == "partial":
+            break
     try:
         from .prompts import PromptLibrary  # noqa: F401
         ctx.prompts.snapshot(ctx.p("control", "prompt-snapshots"))
@@ -608,7 +903,10 @@ def write_axis_navigation(ctx: RunContext, st: dict) -> str:
             if not (root / folder).exists():
                 continue
             stages = [s.name for s in STAGES if RUN_FOLDERS[s.folder] == folder]
-            status = "; ".join(f"{n}: {st.get(n, {}).get('status', 'not started')}{' (STALE: settings changed since)' if st.get(n, {}).get('stale') else ''}" for n in stages) or "n/a"
+            status = "; ".join(
+                f"{n}: {(st.get(n, {}).get('axes') or {}).get(a, st.get(n, {})).get('status', 'not started')}"
+                f"{' (STALE: upstream inputs changed)' if (st.get(n, {}).get('axes') or {}).get(a, st.get(n, {})).get('stale') else ''}"
+                for n in stages) or "n/a"
             atomic_write_text(root / folder / "README.md", (
                 f"# {folder} - axis {a} only\n\n## Purpose\n{purpose}\n\n## Allowed inputs\n{inputs}\n\n"
                 f"## Expected outputs\n{outputs}\n\n## Current status\n{status}\n\n## How to verify this stage\n"
@@ -661,6 +959,7 @@ def safe_navigation(ctx: RunContext) -> None:
 
 def write_navigation(ctx: RunContext) -> None:
     st = ctx.stage_state()
+    _label_stale_reports(ctx)
     qdb = write_question_db(ctx)
     qdb_line = f"- {qdb}\n" if qdb else ""
     if ctx.p("frame", "FRAME-CERTIFICATE.md").exists():

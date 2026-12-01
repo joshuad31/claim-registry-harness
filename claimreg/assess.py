@@ -15,6 +15,7 @@ axis — and the per-axis vectors are merged into one record.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from .header import hypothesis_text
 from .llm.base import LLMRequest
@@ -158,7 +159,9 @@ def _second_reading(ctx, requests, axis_order, ids_of, gauge, first: dict, probl
 
 def assess_stage(ctx) -> dict:
     if not ctx.cfg.get("assess", {}).get("enabled", True):
-        return {"skipped": True}
+        out = {"skipped": True, "reason": "disabled by run configuration", "time": utcnow()}
+        ctx.save("reports", "assessment.json", out, "final-assessment-skipped")
+        return out
     frame = ctx.frame
     gauge = int(frame.get("gauge") or ctx.cfg["quest"].get("gauge", 64))
     # Large registries (300+ witnesses) make the Markdown artifact run past the provider's output
@@ -205,19 +208,52 @@ def assess_stage(ctx) -> dict:
                                    tag=f"final-assessment-{ax_id}", max_output_tokens=max_out,
                                    meta={"frame": frame, "gauge": gauge, "axis": ax_id}))
         axis_order.append(ax_id)
+
+    def answers(reqs, *, fresh=False):
+        return ctx.llm.call_many(reqs, use_cache=not fresh) if reqs else []
+
     # The axes are independent, so ask for all of them at once instead of one slow call after another.
-    responses = ctx.llm.call_many(requests) if requests else []
+    responses = answers(requests)
+    invalid = {}
     for ax_id, res in zip(axis_order, responses):
         if res is None:
-            problems.append(f"{ax_id}: no assessment response")
+            invalid[ax_id] = [f"{ax_id}: no assessment response"]
             continue
         if str(getattr(res, "parse_error", "") or "").startswith("provider error"):
-            problems.append(f"{ax_id}: {res.parse_error}")
+            invalid[ax_id] = [f"{ax_id}: {res.parse_error}"]
+            continue
+        _, axis_problems = _parse_assessment(res, gauge, ax_id, ids_of[ax_id])
+        if axis_problems:
+            invalid[ax_id] = axis_problems
+    # One bounded, fresh recovery round.  A separate salt leaves the old global cache intact and
+    # prevents an invalid recovery answer from being reused on a resume.
+    recovery = [replace(requests[i], user=requests[i].user + "\n\nThe previous assessment was malformed: "
+                        + "; ".join(invalid[ax_id])
+                        + "\nReply again with the complete required fenced JSON contract first.",
+                        tag=requests[i].tag + ":recovery", salt="assessment-recovery")
+                for i, ax_id in enumerate(axis_order) if ax_id in invalid]
+    recovered = answers(recovery, fresh=True)
+    recovered_by_axis = {req.meta["axis"]: res for req, res in zip(recovery, recovered)}
+    for ax_id in list(invalid):
+        res = recovered_by_axis.get(ax_id)
+        data, axis_problems = (_parse_assessment(res, gauge, ax_id, ids_of[ax_id])
+                               if res is not None else ({}, invalid[ax_id]))
+        if axis_problems:
+            problems.extend(axis_problems)
+            rejected.update((data or {}).get("rejected_allocations") or {})
+        else:
+            del invalid[ax_id]
+            responses[axis_order.index(ax_id)] = res
+    for ax_id, res in zip(axis_order, responses):
+        if ax_id in invalid:
+            continue
+        if res is None or str(getattr(res, "parse_error", "") or "").startswith("provider error"):
             continue
         fragments.append(f"<!-- axis {ax_id} -->\n{res.text}")
         call_keys[ax_id], models[ax_id] = res.key, res.model
         data, axis_problems = _parse_assessment(res, gauge, ax_id, ids_of[ax_id])
-        problems.extend(axis_problems)
+        if axis_problems:
+            problems.extend(axis_problems)
         if (data or {}).get("rejected_allocations"):
             rejected.update(data["rejected_allocations"])
         for key in merged:
@@ -242,4 +278,7 @@ def assess_stage(ctx) -> dict:
            "caveat": "Uncalibrated working judgments about what this run's validated record warrants; "
                      "not probabilities of truth and not validated by the crux result."}
     ctx.save("reports", "assessment.json", out, "final-assessment")
+    if invalid:
+        detail = "; ".join(f"{ax}: {'; '.join(probs)}" for ax, probs in invalid.items())
+        raise RuntimeError(f"assessment stage failed: no valid assessment after one fresh recovery attempt: {detail}")
     return {"allocations": merged["allocations"], "problems": problems}

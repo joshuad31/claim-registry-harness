@@ -5,6 +5,7 @@ passed and the raw question otherwise; each witness records which.  With the lan
 the transcoded question is the raw question and nothing changes.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fakes  # noqa: E402
+from claimreg.language import CONFORMANCE_FIXTURES, PROTECTED_PROPERTIES  # noqa: E402
 from claimreg.llm.router import LLM  # noqa: E402
 from claimreg.pipeline import run_pipeline  # noqa: E402
 from claimreg.runctx import RunContext  # noqa: E402
@@ -23,9 +25,28 @@ MARK = "CONTROLLED-FORM"
 SCRIPTED = {"type": "scripted", "model": "scripted-1", "script": "tc"}
 
 
+def conformance_reviewer(req):
+    """Fake blind reviewer: exact fixture answers, SAME for ordinary controlled-form rewrites."""
+    expected = {f["id"]: f for f in CONFORMANCE_FIXTURES}
+    rows = []
+    for it in req.meta.get("items", []):
+        fixture = expected.get(it["item_id"])
+        verdict = fixture["expected"] if fixture else "SAME"
+        changed = fixture["property"] if fixture and fixture["property"] else ""
+        props = {p: "SAME" for p in PROTECTED_PROPERTIES}
+        if changed:
+            props[changed] = "CHANGED"
+        rows.append({"item_id": it["item_id"], "verdict": verdict, "protected_properties": props,
+                     "changed_properties": [changed] if changed else [],
+                     "reason": "fixture answer" if fixture else "only the declared controlled-form marker changed"})
+    return json.dumps({"items": rows})
+
+
 def transcoder(fail_qids=()):
     """A transcoder that marks every question it rewrites, and returns REVIEW for ``fail_qids``."""
     def run(req, provider):
+        if req.role == "transcode_reviewer":
+            return conformance_reviewer(req)
         out = []
         for it in req.meta.get("items", []):
             new = f"{MARK} {it['raw']}" if it["type"] == "QUESTION" else it["raw"]
@@ -88,7 +109,8 @@ class QuestionTranscodingTest(unittest.TestCase):
 
     def test_labels_the_constructor_and_the_auditor_read_the_transcoded_question(self):
         fakes.SCRIPTS["tc"] = transcoder()
-        ctx, sc = self.run_to_transcode({"language": {"mode": "labels"}, "roles": {"transcoder": "scripted"},
+        ctx, sc = self.run_to_transcode({"language": {"mode": "labels"},
+                                         "roles": {"transcoder": "scripted", "transcode_reviewer": "scripted"},
                                          "providers": {"scripted": SCRIPTED}})
         rec = sc.load("witnesses", "01_question-applications/transcoded-questions.json")
         self.assertTrue(all(i["status"] == "PASS" and i["transcoded"].startswith(MARK) for i in rec["items"]))
@@ -107,7 +129,8 @@ class QuestionTranscodingTest(unittest.TestCase):
         self.assertEqual(ctx.stage_state()["witnesses"]["summary"]["A1"]["question_forms"]["raw_fallback"], 0)
 
     def test_a_question_that_did_not_pass_falls_back_to_raw_and_says_so(self):
-        ctx, sc = self.run_to_transcode({"language": {"mode": "labels"}, "roles": {"transcoder": "scripted"},
+        ctx, sc = self.run_to_transcode({"language": {"mode": "labels"},
+                                         "roles": {"transcoder": "scripted", "transcode_reviewer": "scripted"},
                                          "providers": {"scripted": SCRIPTED}}, fail_first=True)
         cons = self.by_question("witness_constructor")
         own = [user for tag, user in cons if f"-{self.bad}:" in tag]
@@ -121,7 +144,7 @@ class QuestionTranscodingTest(unittest.TestCase):
 
     def test_hold_keeps_the_application_for_review_instead(self):
         ctx, sc = self.run_to_transcode({"language": {"mode": "labels", "question_fallback": "hold"},
-                                         "roles": {"transcoder": "scripted"},
+                                         "roles": {"transcoder": "scripted", "transcode_reviewer": "scripted"},
                                          "providers": {"scripted": SCRIPTED}}, fail_first=True)
         self.assertFalse([t for t, _ in self.by_question("witness_constructor") if f"-{self.bad}:" in t])
         held = [h for h in sc.load("witnesses", "04_repaired-or-held/held.json") if h["qid"] == self.bad]

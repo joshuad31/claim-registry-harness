@@ -25,6 +25,7 @@ ROLES = [
     "unit_deriver",          # hypothesis -> coverage units
     "dictionary_reviewer",   # contextual-sense review (language layer)
     "transcoder",            # controlled-English rewrite (language layer)
+    "transcode_reviewer",    # blind original-vs-transcoded conformance review (language layer)
     "witness_constructor",   # (question, validated FRD) -> witness
     "witness_auditor",       # independent two-direction fidelity audit
     "matcher_a",             # semantic matching pass A
@@ -44,6 +45,7 @@ ROLES = [
 
 # A role the user did not route follows another role's routing instead of the global default.
 ROLE_FOLLOWS = {"frd_assessor": "assessor", "assessor_b": "assessor", "match_router": "matcher_a", "quest_manager": "coordinator", "quest_investigator": "investigator",
+                "transcode_reviewer": "witness_auditor",
                 "frame_gate": "assessor"}   # the coach (cr sign, the checkpoints) consults the model that scores the run
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -67,6 +69,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "duplicates": {},
         # words of each source file read when the harness drafts the index
         "index_max_words": 60000,
+        # Read-only compatibility for archived runs. New admission still enforces 210,000 bytes.
+        "allow_legacy_oversized_sources": False,
     },
     "frame": {
         "header_file": "01_FRAME/header.md",
@@ -160,6 +164,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "validator_source_words": 14000,
         "quote_min_ratio": 0.92,      # fuzzy fallback threshold for long quotations
         "quote_gate": "block",        # block: an FRD whose quotation is not found in its source is not READY
+        "require_semantic_review": True,  # API validators must return the protected-property fidelity contract
     },
     "retention": {
         "keep_fraction": 0.80,        # never archive more than 20% of READY FRDs
@@ -181,7 +186,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "finding_sized": True,        # model-written required units must be finding-sized (one revision, then demoted)
     },
     "language": {
-        "mode": "off",                # off | labels  (labels = dictionary + transcoder)
+        "mode": "off",                # off | labels  (off is explicit IDENTITY; labels requires blind conformance review for PASS)
         "min_sentences": 3,           # three distinct example sentences per active sense
         "max_candidates": 40,
         "dictionary_file": None,      # optional frozen dictionary to reuse (spec 22.2)

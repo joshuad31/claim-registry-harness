@@ -25,6 +25,17 @@ def _quote(h: dict) -> str:
     return " ".join(h["statement"].split()[:8])
 
 
+def _compiler_output(units):
+    """Fresh API fixture uses the current compilation/provenance contract."""
+    for u in units:
+        if u["type"] == "REQUIRED_SUPPORT":
+            u.update(slot_id=u["code"], form="SINGLE", required_for_coverage=True,
+                     grouping_unresolved=False, sentence_number=1,
+                     derivation_rationale="One finding-sized premise from the quoted sentence.")
+    return {"units": units, "sentence_readings": [{"sentence_number": 1, "reading": "SINGLE",
+            "unit_codes": [u["code"] for u in units], "note": "One premise plus any evaluative restatement."}]}
+
+
 class VerdictLintTest(unittest.TestCase):
     def test_verdicts_are_flagged_and_findings_are_not(self):
         for t in ("The available pharmacological evidence supports a coherent causal explanation.",
@@ -63,13 +74,13 @@ class UnitRevisionTest(unittest.TestCase):
             h = req.meta["hypothesis"]
             q = _quote(h)
             if "REVISION REQUESTED" not in req.user:
-                return {"units": [{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": q,
-                                   "text": "The available evidence supports a coherent explanation of the effect."}]}
-            return {"units": [
+                return _compiler_output([{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": q,
+                                   "text": "The available evidence supports a coherent explanation of the effect."}])
+            return _compiler_output([
                 {"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": q, "serves": "functional link",
                  "text": "The treatment increases yield in at least one field trial."},
                 {"code": "J1", "type": "EVALUATIVE_JUDGMENT", "source_quote": q,
-                 "text": "The available evidence supports a coherent explanation of the effect."}]}
+                 "text": "The available evidence supports a coherent explanation of the effect."}])
         ctx, units, summ = self.run_units(script)
         req = [u for u in units if u["type"] == "REQUIRED_SUPPORT"]
         self.assertTrue(req and all(u["active"] for u in req))
@@ -81,8 +92,8 @@ class UnitRevisionTest(unittest.TestCase):
 
     def test_a_unit_still_verdict_sized_after_revision_is_demoted_not_required(self):
         def script(req, prov):
-            return {"units": [{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": _quote(req.meta["hypothesis"]),
-                               "text": "The available evidence supports a coherent explanation of the effect."}]}
+            return _compiler_output([{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": _quote(req.meta["hypothesis"]),
+                               "text": "The available evidence supports a coherent explanation of the effect."}])
         ctx, units, summ = self.run_units(script)
         self.assertFalse(any(u["type"] == "REQUIRED_SUPPORT" for u in units))
         self.assertTrue(all(u["type"] == "EVALUATIVE_JUDGMENT" and u["derived_type"] == "REQUIRED_SUPPORT"

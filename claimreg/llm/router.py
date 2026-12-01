@@ -6,7 +6,7 @@ Usage::
     responses = llm.call_many([LLMRequest(...), ...])   # may raise Pending
 
 Every completed call is cached under ``<project>/cache/llm/`` by a key built
-from (role, prompts, model identity, temperature, salt).  A rerun with the
+from (role, prompts, effective endpoint/generation settings, model identity and salt). A rerun with the
 same inputs is therefore free and exactly reproducible, and a fork that
 changes nothing upstream reuses the parent's answers.
 
@@ -118,6 +118,7 @@ class LLM:
         self.error_count = 0          # failed calls in this process (deliberate skips excluded)
         self.failovers = 0            # answers that came from a provider other than the first in its list
         self.down: dict[str, str] = {}   # providers that cannot work in this run (no credits, bad key, no such model)
+        self._legacy_cache_notices: set[str] = set()
         self.calls_made = int(st.get("calls_made", 0))
         self.usd_spent = float(st.get("usd_spent", 0.0))
 
@@ -156,7 +157,7 @@ class LLM:
         return self.provider_for(role).kind in ("openai", "anthropic")
 
     def key_for(self, req: LLMRequest) -> str:
-        return req.key(self.provider_for(req.role).identity)
+        return self.provider_for(req.role).cache_key(req)
 
     def _cache_path(self, key: str) -> Path:
         return self.cache_dir / key[:2] / f"{key}.json"
@@ -169,7 +170,7 @@ class LLM:
         original provider and model in the record."""
         rec = None
         for prov in self.providers_for(req.role):
-            rec = read_json(self._cache_path(req.key(prov.identity)))
+            rec = self._cached_for_provider(req, prov)
             if rec:
                 break
         if not rec:
@@ -177,8 +178,7 @@ class LLM:
                 pcfg = self.cfg["providers"].get(name)
                 if not pcfg:
                     continue
-                alt = self._provider(name).identity
-                rec = read_json(self._cache_path(req.key(alt)))
+                rec = self._cached_for_provider(req, self._provider(name))
                 if rec:
                     break
         if not rec:
@@ -187,6 +187,21 @@ class LLM:
         resp = LLMResponse(**{k: v for k, v in r.items() if k in LLMResponse.__dataclass_fields__})
         resp.cached = True
         return resp
+
+    def _cached_for_provider(self, req: LLMRequest, prov: BaseProvider):
+        key = prov.cache_key(req)
+        rec = read_json(self._cache_path(key))
+        if rec:
+            identity = rec.get("cache_identity")
+            if identity is None or identity == prov.cache_identity(req):
+                return rec
+            self._log(req, None, "cache_identity_mismatch", "Cached effective settings do not match", prov=prov)
+        legacy = req.key(prov.identity)
+        if legacy != key and legacy not in self._legacy_cache_notices and self._cache_path(legacy).is_file():
+            self._legacy_cache_notices.add(legacy)
+            self._log(req, None, "cache_legacy_unverified",
+                      "Legacy API cache does not record effective generation settings; retained but not reused", prov=prov)
+        return None
 
     def _save_state(self) -> None:
         write_json(self.state_path, {"calls_made": self.calls_made,
@@ -198,7 +213,7 @@ class LLM:
         prov = prov or self.provider_for(req.role)
         row = {
             "time": utcnow(), "status": status, "role": req.role, "tag": req.tag,
-            "key": resp.key if resp else req.key(prov.identity),
+            "key": resp.key if resp else prov.cache_key(req),
             "provider": resp.provider if resp else prov.name,
             "model": resp.model if resp else prov.model,
             "cached": bool(resp and resp.cached),
@@ -305,7 +320,8 @@ class LLM:
         # A request can also say its answer is useless if cut off (the part the harness reads is at the
         # end): then a partial answer is retried the same way.
         cut = (resp.finish_reason or "").lower() in ("length", "max_tokens")
-        if is_live and cut and (not (resp.text or "").strip() or (req.meta or {}).get("retry_if_truncated")):
+        if is_live and cut and (req.expect_json or not (resp.text or "").strip()
+                                or (req.meta or {}).get("retry_if_truncated")):
             import dataclasses
             cur = int(req.max_output_tokens or prov.cfg.get("max_output_tokens") or 8000)
             bigger = dataclasses.replace(req, max_output_tokens=min(max(cur * 4, 32000), 64000))
@@ -372,22 +388,51 @@ class LLM:
                 self._save_state()
         return resp
 
-    def call(self, req: LLMRequest, validate: Callable | None = None) -> LLMResponse:
-        hit = self.cached(req)
+    def call(self, req: LLMRequest, validate: Callable | None = None,
+             use_cache: bool = True) -> LLMResponse:
+        """Answer a request, optionally ignoring (but never deleting) stored cache entries.
+
+        ``validate`` applies to both cached and fresh answers.  An invalid cache hit is
+        bypassed so it cannot permanently trap a request; callers needing a separate recovery
+        key can salt the request as well as passing ``use_cache=False``.
+        """
+        hit = self.cached(req) if use_cache else None
         if hit is not None:
             if req.expect_json and hit.parsed is None and not hit.parse_error:
                 try:
                     hit.parsed = extract_json(hit.text)
                 except JSONExtractError as e:
                     hit.parse_error = str(e)
-            self._log(req, hit, "cache")
-            return hit
+            problem = None
+            if req.expect_json and hit.parsed is None:
+                problem = "answer was not valid JSON"
+            elif (hit.finish_reason or "").lower() in ("length", "max_tokens"):
+                problem = "cached answer was truncated"
+            if validate is not None and not problem:
+                if req.expect_json and hit.parsed is None:
+                    problem = "answer was not valid JSON"
+                else:
+                    problem = validate(hit.parsed if req.expect_json else hit.text)
+            if not problem:
+                self._log(req, hit, "cache")
+                return hit
+            hit.parse_error = f"validation: {problem}"
+            self._log(req, hit, "cache_invalid", hit.parse_error)
+        if self.cfg.get("offline_cache_only"):
+            # Finish deterministic downstream stages without spending money. A cache miss is an
+            # explicit empty answer, never a fabricated judgment; callers record it as MISSING.
+            miss = LLMResponse(text="{}" if req.expect_json else "",
+                               parsed={} if req.expect_json else None,
+                               provider="offline", model="cache-only",
+                               parse_error="offline cache miss")
+            self._log(req, miss, "cache_miss_offline")
+            return miss
         chain = self.providers_for(req.role)
         skipped: list[dict] = []
         resp: LLMResponse | None = None
         for n, prov in enumerate(chain):
             last = n == len(chain) - 1
-            key = req.key(prov.identity)
+            key = prov.cache_key(req)
             if prov.name in self.down:
                 why = "skipped for this run: " + self.down[prov.name]
                 if last:
@@ -417,6 +462,11 @@ class LLM:
                 skipped.append({"provider": prov.name, "model": prov.model, "reason": reason})
                 continue
             problem = self._unusable(req, resp)
+            if problem and last:
+                # A syntactically or semantically unusable answer is a failed model call even
+                # when the provider returned HTTP 200. The stage must not be marked done.
+                with self._lock:
+                    self.error_count += 1
             if problem and not last:
                 skipped.append({"provider": prov.name, "model": prov.model, "reason": problem})
                 self._log(req, resp, "failover", problem, prov=prov)
@@ -427,7 +477,8 @@ class LLM:
             if (not req.expect_json or resp.parsed is not None) and (resp.text or "").strip():
                 write_json(self._cache_path(key), {
                     "request": req.to_record(), "response": resp.to_record(),
-                    "provider_identity": prov.identity, "saved": utcnow()})
+                    "provider_identity": prov.identity, "cache_identity": prov.cache_identity(req),
+                    "saved": utcnow()})
             if skipped:
                 with self._lock:
                     self.failovers += 1
@@ -439,13 +490,14 @@ class LLM:
         return self.providers_for(req.role)[0].kind in self.LIVE and self.cached(req) is None
 
     def call_many(self, reqs: list[LLMRequest], validate: Callable | None = None,
-                  allow_pending: bool = False) -> list[LLMResponse | None]:
+                  allow_pending: bool = False, use_cache: bool = True) -> list[LLMResponse | None]:
         """Run many independent requests.
 
         Pending queue items are collected; if any remain, ``Pending`` is raised
         after every other request has been tried (so one export holds the whole
         batch).  With ``allow_pending=True`` the pending slots are returned as
-        ``None`` instead.
+        ``None`` instead.  ``use_cache=False`` asks providers for fresh answers
+        without deleting any stored cache entries.
         """
         results: list[LLMResponse | None] = [None] * len(reqs)
         pending: list[str] = []
@@ -455,7 +507,7 @@ class LLM:
         def run_one(i: int, errors: list | None = None) -> None:
             r = reqs[i]
             try:
-                results[i] = self.call(r, validate)
+                results[i] = self.call(r, validate, use_cache=use_cache)
             except Pending as p:
                 with lock:
                     pending.extend(p.keys)

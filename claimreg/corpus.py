@@ -165,12 +165,14 @@ def current_manifest(project_dir: Path) -> dict | None:
 class Corpus:
     """In-memory view of the manifest's sources with a BM25 index over chunks."""
 
-    def __init__(self, manifest: dict, chunk_words: int = 320, overlap: int = 40):
+    def __init__(self, manifest: dict, chunk_words: int = 320, overlap: int = 40,
+                 enforce_source_ceiling: bool = True):
         from .corpus_intake import MAX_SOURCE_BYTES
-        for source in manifest["sources"]:
-            path = Path(manifest["source_dir"]) / source["filename"]
-            if path.is_file() and path.stat().st_size > MAX_SOURCE_BYTES:
-                raise ValueError("Corpus file exceeds 210,000 bytes; run cr corpus before continuing: " + source["filename"])
+        if enforce_source_ceiling:
+            for source in manifest["sources"]:
+                path = Path(manifest["source_dir"]) / source["filename"]
+                if path.is_file() and path.stat().st_size > MAX_SOURCE_BYTES:
+                    raise ValueError("Corpus file exceeds 210,000 bytes; run cr corpus before continuing: " + source["filename"])
         self.manifest = manifest
         self.source_dir = Path(manifest["source_dir"])
         self.by_name = {s["filename"]: s for s in manifest["sources"]}
@@ -359,8 +361,15 @@ class Corpus:
 
 _LIMITER_RE = re.compile(r"\b(?:only|unless|except|if|but|however|although|though|whereas)\b", re.I)
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
-# a citation marker stuck to the word before it once superscripts are flattened: "study28", "al.32"
-_GLUED_CITE = re.compile(r"(?:(?<=[a-z])|(?<=[a-z][.)]))\d[\d,\-]*")
+# A citation marker stuck to the word before it once superscripts are flattened:
+# "study28", "studies17,25", "al.32".  Do not treat every letter-digit join as
+# a citation: "T4", "Z2" and "AUC0-48h" carry data, not references.
+_GLUED_CITE = re.compile(
+    r"\b(?:(?:stud(?:y|ies)|trials?|reports?|references?|refs?|cases?|cohorts?|"
+    r"participants?|subjects?)\d(?:\d|[,\-]\s*\d)*|al\.\s*\d(?:\d|[,\-]\s*\d)*)", re.I)
+# Punctuation is usually representation only, but relation and unit symbols are
+# not: changing < to >, dropping %, or moving a minus sign reverses a claim.
+_COMPARISON_PUNCT = re.compile(r"[^\w<>=!~+%/\u00b0-]", re.UNICODE)
 _LOCATOR_RE = re.compile(r"^[(\[]?\s*(?:fig(?:ure)?|table|section|abstract|results?|methods?|discussion|"
                          r"introduction|conclusions?|summary|opening|page|p\.|para(?:graph)?|appendix|"
                          r"supplement|box|panel|footnote|caption|heading|title)\b", re.I)
@@ -371,13 +380,19 @@ def _protected_words(s: str) -> list[str]:
     return [m.group(0) for rx in (NEGATION_RE, MODAL_RE, _LIMITER_RE) for m in rx.finditer(s)]
 
 
+def _without_citation_markers(s: str) -> str:
+    """Drop reference numbers but retain the word they were attached to."""
+    return _GLUED_CITE.sub(lambda m: re.sub(r"[\d,\-\s]+$", "", m.group(0)), s)
+
+
 def _difference_problem(q: str, s: str) -> str:
     """'' when the quotation stretch ``q`` and the source stretch ``s`` it stands for differ only in
     ways that cannot change the meaning; otherwise what is wrong, in words."""
-    import difflib
     from collections import Counter
     if re.sub(r"\s+", "", q) == re.sub(r"\s+", "", s):
         return ""
+    if not q.strip() and _GLUED_CITE.fullmatch(s.strip()):
+        return ""                      # the whole differing span is an omitted citation marker
     dq, ds = Counter(_DIGITS.findall(q)), Counter(_DIGITS.findall(s))
     if dq != ds:
         extra_s = ds - dq
@@ -390,10 +405,16 @@ def _difference_problem(q: str, s: str) -> str:
         words = sorted(((ps - pq) + (pq - ps)).elements())
         return (f"the quotation changes or leaves out \"{', '.join(words)}\" "
                 f"(quotation \"{q.strip()[:60]}\", source \"{s.strip()[:60]}\")")
-    lq, ls = re.sub(r"[^a-z]", "", q), re.sub(r"[^a-z]", "", s)
-    same = sum(b.size for b in difflib.SequenceMatcher(None, lq, ls, autojunk=False).get_matching_blocks())
-    if len(lq) - same > 3:
-        return f"the quotation has words the source does not have here (\"{q.strip()[:60]}\")"
+    # Character similarity is only a locator, never permission to substitute a
+    # content word.  Once citation markers and representation-only punctuation
+    # are folded, the remaining characters (including relation/unit signs) must
+    # agree in order.  This also catches suffix edits and moved digits that a
+    # bag-of-numbers check cannot distinguish.
+    lq = _COMPARISON_PUNCT.sub("", q)
+    ls = _COMPARISON_PUNCT.sub("", _without_citation_markers(s))
+    if lq != ls:
+        return (f"the quotation changes words or meaning-bearing symbols "
+                f"(quotation \"{q.strip()[:60]}\", source \"{s.strip()[:60]}\")")
     return ""
 
 
@@ -467,11 +488,13 @@ def _span_cover(ns: str, nq: str, max_spans: int = 4, min_words: int = 3, short_
         if spans:
             gap = ns[pos:at]
             n_gap = len(gap.split())
-            if n_gap <= short_gap:
-                bad = _protected_words(gap) + [d for d in _DIGITS.findall(_GLUED_CITE.sub("", gap))]
-                if bad:
+            if re.search(r"\w", gap, re.UNICODE):
+                pieces = [x.strip() for x in re.split(r"(?<=[.!?])\s+", gap.strip()) if x.strip()]
+                layout_only = bool(pieces) and all(
+                    re.match(r"^(?:fig(?:ure)?\.?|table|panel|caption)\b", x, re.I) for x in pieces)
+                if not layout_only:
                     return {"found": False, "why": f"the quotation skips \"{gap.strip()[:80]}\" without an ellipsis; "
-                                                   f"the skipped words include \"{bad[0]}\""}
+                                                   "substantive source text may not be omitted by a layout-span match"}
             skipped.append(n_gap)
         spans.append(j - i)
         pos = at + len(" ".join(words[i:j]))
@@ -509,12 +532,18 @@ def find_quote(source_text: str, quote: str, min_ratio: float = 0.92) -> dict:
     segs = [x for x in segs if len(x.split()) >= 3]
     if len(segs) >= 2 or (len(segs) == 1 and len(raw_segs) > 1):
         long_segs = [x for x in segs if len(x.split()) >= 5]
-        miss = [x for x in segs if x not in ns]
+        miss, pos = [], 0
+        for segment in segs:
+            at = _find_bounded(ns, segment, pos)
+            if at < 0:
+                miss.append(segment)
+            else:
+                pos = at + len(segment)
         if long_segs and not miss:
             return {"found": True, "method": "segments", "segments": len(segs)}
         if long_segs and len(miss) <= len(segs) // 4 and all(len(m.split()) < 12 for m in miss):
-            alnum = re.sub(r"[^a-z0-9]", "", ns)
-            bad = [m for m in miss if not _segment_acceptable(ns, alnum, m, min_ratio)]
+            comparable = _COMPARISON_PUNCT.sub("", ns)
+            bad = [m for m in miss if not _segment_acceptable(ns, comparable, m, min_ratio)]
             if not bad:
                 return {"found": True, "method": "segments_partial",
                         "segments": len(segs), "missing": miss[:3]}
@@ -539,7 +568,7 @@ def find_quote(source_text: str, quote: str, min_ratio: float = 0.92) -> dict:
 
 def _segment_acceptable(ns: str, ns_alnum: str, seg: str, min_ratio: float) -> bool:
     """May a passage of an ellipsis quotation that is not in the source word for word be let through?"""
-    squeezed = re.sub(r"[^a-z0-9]", "", seg)
+    squeezed = _COMPARISON_PUNCT.sub("", seg)
     if len(squeezed) >= 8 and squeezed in ns_alnum:
         return True                        # the same characters; only spacing or punctuation differs
     if len(seg.split()) <= 12 and not _protected_words(seg) and (

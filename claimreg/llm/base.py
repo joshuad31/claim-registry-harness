@@ -35,6 +35,7 @@ class LLMRequest:
     max_output_tokens: int | None = None
     temperature: float | None = None
     salt: str = ""                 # forces a distinct, independent request (e.g. pass B)
+    extra_body: dict = field(default_factory=dict)  # provider-specific request fields
     meta: dict = field(default_factory=dict)   # not sent; stored with the record
 
     def key(self, model_identity: str) -> str:
@@ -42,6 +43,7 @@ class LLMRequest:
             "role": self.role, "system": self.system, "user": self.user,
             "expect_json": self.expect_json, "model": model_identity,
             "temperature": self.temperature, "salt": self.salt,
+            "max_output_tokens": self.max_output_tokens, "extra_body": self.extra_body,
         }
         return sha256_text(canonical_json(body))[:24]
 

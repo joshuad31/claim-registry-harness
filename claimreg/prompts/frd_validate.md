@@ -22,6 +22,10 @@ Check the provisional label against the source; correct a mistaken label in the 
 4. verdict - RIGHT / MOSTLY RIGHT / PARTLY RIGHT / WRONG / NOT FOUND / SOURCE UNAVAILABLE, with a brief explanation. Evaluate the ORIGINAL candidate; preserve its wording when changed and explain material repairs.
 5. provenance - OWN_RESULT / DERIVED_FROM(ancestor) / DERIVATIVE_UNKNOWN, as confirmed or corrected against the source. OWN_RESULT only when this source produced the finding itself (its own data, measurement or analysis). When this source is reporting another study's finding (a review, a guideline, an introduction or discussion citing earlier work), use DERIVED_FROM(<the earlier study as this source cites it: first author and year, or its filename if you know it>). The ancestor is never this source's own filename. Use DERIVATIVE_UNKNOWN when the finding is clearly not this source's own but the earlier study cannot be identified.
 
+## Semantic fidelity contract
+
+For semantic_review, compare the corrected claim with the supporting source passage property by property. Use SAME only when the claim preserves that property; otherwise use CHANGED or UNSURE and explain it in verdict_explanation. A verbatim quotation alone does not make the claim supported. READY requires claim_entailed_by_source=SAME and no CHANGED/UNSURE property.
+
 ## Deliverable
 
 Produce a repaired, source-supported FRD. Correct known defects in claim, citation, attribution, scope, labels, and provenance. Mark READY FOR WITNESS CONSTRUCTION only when claim and evidence support faithful compression without unresolved material defects. Otherwise mark NOT READY FOR WITNESS CONSTRUCTION; it is retained for audit. Readiness evaluates the repaired FRD independently of the verdict.
@@ -55,6 +59,7 @@ Return ONLY a JSON object:
   "provenance": "",
   "readiness": "READY FOR WITNESS CONSTRUCTION | NOT READY FOR WITNESS CONSTRUCTION",
   "readiness_reason": "",
-  "children": [ {"claim": "", "source_text": "", "citation": {"filename": "", "locator": ""}, "evidence_label": "", "provenance": "", "readiness": "", "readiness_reason": ""} ]
+  "semantic_review": {"attribution": "SAME", "actor_action": "SAME", "polarity": "SAME", "modality": "SAME", "conditions": "SAME", "quantity": "SAME", "scope": "SAME", "claim_entailed_by_source": "SAME"},
+  "children": [ {"claim": "", "source_text": "", "citation": {"filename": "", "locator": ""}, "evidence_label": "", "provenance": "", "readiness": "", "readiness_reason": "", "semantic_review": {"attribution": "SAME", "actor_action": "SAME", "polarity": "SAME", "modality": "SAME", "conditions": "SAME", "quantity": "SAME", "scope": "SAME", "claim_entailed_by_source": "SAME"}} ]
 }
 Use an empty list for "children" unless you split the claim.

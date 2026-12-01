@@ -122,7 +122,10 @@ def _load_all(ctx) -> dict:
     ret = ctx.load("frds", "05_validated/retained-frds.json", default=None)
     if ret is None:
         ret = ctx.load("frds", "05_validated/validated-frds.json", default=[]) or []
-    d["vfrds"] = {v["vfrd_id"]: v for v in ret}
+    from .frd import current_quote_audit, witness_quote_quarantine
+    audit = current_quote_audit(ctx)
+    d["vfrds"] = {v["vfrd_id"]: v for v in audit["records"]}
+    d["quote_quarantine"] = witness_quote_quarantine(ctx, list(d["witnesses"].values()))
     d["questions"] = {q["qid"]: q for q in (ctx.load("discovery", "01_issued-questions/questions.json", default=[]) or [])}
     d["responses"] = {r["qid"]: r for r in (ctx.load("discovery", "02_query-responses/responses.json", default=[]) or [])}
     d["coverage"] = (ctx.load("coverage", "coverage.json", default={}) or {}).get("hypotheses", {})
@@ -131,7 +134,10 @@ def _load_all(ctx) -> dict:
     d["tests"] = ctx.load("crux", "03_portability-tests/tests.json", default=[]) or []
     from .matching import relations_index
     d["relations"] = list(relations_index(ctx).values())   # includes human decisions, if any
+    from .matching import matching_progress
     d["match_summary"] = ctx.load("matching", "03_match-records/summary.json", default={}) or {}
+    raw_relations = ctx.load("matching", "03_match-records/relations.json", default=[]) or []
+    d["match_summary"].update(matching_progress(raw_relations))
     d["qualification"] = ctx.load("matching", "02_match-fixtures/qualification.json", default={}) or {}
     d["assessment"] = ctx.load("reports", "assessment.json", default={}) or {}
     d["closeout"] = ctx.load("discovery", "06_closeout/closeout.json", default={}) or {}
@@ -155,7 +161,9 @@ def _load_all(ctx) -> dict:
         except Exception:  # noqa: BLE001 - a reading aid
             req = {}
     d["requirements"] = req or {}
-    return d
+    from .reading_packet import quarantine_reader_data, stale_input_stages
+    d["stale_prerequisites"] = stale_input_stages(ctx)
+    return quarantine_reader_data(d)
 
 
 def _study_phrase(ctx, d, wids) -> str:
@@ -489,6 +497,25 @@ def build_report(ctx, metrics: dict, summary_text: str | None, stamp: bool = Tru
              "not guarantee that every relevant item was extracted from the corpus, and a crux result does "
              "not establish a witness's truth, authority, independence or dispositive weight.")
     L.append("")
+    reading = (ctx.load("reports", "reading-packets.json", default={}) or {}).get("packets", [])
+    if d.get("stale_prerequisites"):
+        L += ["**STALE INPUTS — INSPECTION ONLY:** " + ", ".join(d["stale_prerequisites"]) +
+              ". Old quotations are shown for inspection; no current coverage, crux or assessment conclusion is claimed.", ""]
+    if d.get("quote_quarantine"):
+        L += ["**QUOTATION REVIEW REQUIRED:** " + str(len(d["quote_quarantine"])) +
+              " witness(es) are quarantined because their parent quotations fail the current check or are missing. "
+              "They are excluded from support and objections. Historical coverage, crux and assessment conclusions "
+              "must be recomputed after repair; a missing current result is not a negative scientific finding.", ""]
+    if reading:
+        L += ["## Recommended reading", "",
+              "Open [`READING-PACKET.md`](READING-PACKET.md) for the source quotations, one recommended valid "
+              "reading set per completely covered hypothesis, and best-available quotations for incomplete "
+              "hypotheses. Coverage presents support; it does not mean a hypothesis defeated its rivals.", ""]
+        for packet in reading:
+            L.append(f"- **{packet['hypothesis_id']}** — {packet['coverage_status']}; "
+                     + (f"{len(packet['recommended'])} quotations in the recommended set" if packet["complete"]
+                        else "partial reading; no complete valid set"))
+        L.append("")
     if summary_text:
         L += ["## Analyst summary (generated from the run record; adds no evidence)", "", summary_text, ""]
     # pipeline table
@@ -503,7 +530,9 @@ def build_report(ctx, metrics: dict, summary_text: str | None, stamp: bool = Tru
           f"| Witnesses | {m['witnesses_released']} released, {len(d['held'])} held"
           + (f"; they rest on {m['studies_behind_witnesses']} studies" if m.get("studies_behind_witnesses") is not None
              else "") + " |",
-          f"| Matching | {d['match_summary'].get('pairs_assessed', 0)} pairs judged "
+          f"| Matching | {d['match_summary'].get('pairs_decided', 0)} pairs decided of "
+          f"{d['match_summary'].get('pairs_planned', 0)} selected; "
+          f"{d['match_summary'].get('pairs_with_any_judgment', 0)} got at least one pass "
           f"({d['match_summary'].get('agreed', 0)} agreed, {d['match_summary'].get('model_adjudicated', 0)} "
           f"model-adjudicated) |",
           f"| Coverage | " + "; ".join(f"{h}: {c['status'].replace('_', ' ').lower()} "
@@ -751,7 +780,12 @@ def build_report(ctx, metrics: dict, summary_text: str | None, stamp: bool = Tru
         if a.get("second_reader_note"):
             L.append(f"- One reader: {a['second_reader_note']}")
         L.append("")
+    elif a.get("skipped"):
+        L += ["## Final assessment", "",
+              f"Skipped: {a.get('reason', 'disabled by run configuration')}. No current allocation is reported.", ""]
     lad = _ladder_lines(ctx, frame) if not summary_record else []
+    if a.get("skipped"):
+        lad = [line for line in lad if f"`{ctx.run_id}`" not in line]
     if lad:
         L += ["## Frames scored", "",
               "Every frame scored for these axes (`01_FRAME/FRAME-LADDER.md`). A mean over one scoring and a "
@@ -789,8 +823,9 @@ def build_report(ctx, metrics: dict, summary_text: str | None, stamp: bool = Tru
             f"ONE_PASS_ONLY wherever it appears") if ms.get('one_pass_only') else "")
         + (f"; {sum(1 for r in d['relations'] if r.get('basis') == 'HUMAN')} relations were set by a human reviewer"
            if any(r.get('basis') == 'HUMAN' for r in d['relations']) else "") + ".",
-        f"{ms.get('pairs_not_assessed_prefilter', 0)} witness-unit pairs were outside the lexical shortlist and "
-        f"count as no relation; missed matches are the main source of false cruxes (spec 29.1). Every witness "
+        f"{ms.get('pairs_not_assessed_prefilter', 0)} witness-unit pairs were outside the selected shortlist and "
+        f"were not judged, so they do not establish absence of support; missed matches are a source of false cruxes "
+        f"(spec 29.1). Every witness "
         f"used in crux testing was judged against every rival unit.",
         f"Matcher qualification: pass A {q.get('pass_a_correct', '?')}/{q.get('fixtures', '?')}, pass B "
         f"{q.get('pass_b_correct', '?')}/{q.get('fixtures', '?')} fixtures; unqualified patterns: "
@@ -868,6 +903,7 @@ def _html(ctx, d, report_md: str, metrics: dict) -> str:
         "coverage": d["coverage"], "crux": d["crux"], "relations": rel,
         "tests": [t for t in d["tests"] if t.get("tests_failed")], "metrics": metrics,
         "assessment": d["assessment"], "report": report_md, "packets": d.get("packets", []),
+        "reading_packets": (ctx.load("reports", "reading-packets.json", default={}) or {}).get("packets", []),
         "requirements": (d.get("requirements") or {}).get("hypotheses", {}),
     }
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
@@ -878,8 +914,13 @@ def _html(ctx, d, report_md: str, metrics: dict) -> str:
 def report_stage(ctx) -> dict:
     metrics = compute_metrics(ctx)
     ctx.save("reports", "metrics.json", metrics, "metrics")
+    from .reading_packet import write_reading_packet
+    reading_summary = write_reading_packet(ctx)
     summary_text = None
-    if ctx.cfg["report"].get("llm_summary", True):
+    from .reading_packet import stale_input_stages
+    from .frd import current_quote_audit
+    inspection_only = bool(stale_input_stages(ctx) or current_quote_audit(ctx)["failed"])
+    if ctx.cfg["report"].get("llm_summary", True) and not inspection_only:
         d = _load_all(ctx)
         record = build_report(ctx, metrics, None, stamp=False, summary_record=True)
         system, user, _ = ctx.prompts.render("report_summary.md", MAX_WORDS=350, RECORD=truncate_words(record, 3500))
@@ -893,8 +934,9 @@ def report_stage(ctx) -> dict:
                                                 "crux": {"candidates": len((d["crux"] or {}).get(
                                                     "candidates", []))}}))
         except ProviderError as e:
-            if "skipped by the queue operator" not in str(e):
-                raise
+            # The analyst summary is optional. A missing replay cache or provider outage must
+            # not prevent the deterministic report and reading packet from being produced.
+            ctx.log(f"   report: optional analyst summary unavailable ({e})")
             res = None
         if res is not None and isinstance(res.parsed, dict):
             summary_text = str(res.parsed.get("summary", "")).strip() or None
@@ -909,7 +951,8 @@ def report_stage(ctx) -> dict:
     d["packets"] = packets
     atomic_write_text(ctx.p("reports", "report.html"), _html(ctx, d, md, metrics))
     ctx.register(ctx.p("reports", "report.html"), "audit-browser")
-    return {"report_words": word_count(md), "crux_candidates": len(d["crux"].get("candidates", []))}
+    return {"report_words": word_count(md), "crux_candidates": len(d["crux"].get("candidates", [])),
+            "reading_packet": reading_summary}
 
 
 HTML_TEMPLATE = r"""<!doctype html>
@@ -941,13 +984,15 @@ const W=Object.fromEntries(D.witnesses.concat(D.held).map(w=>[w.witness_id,w]));
 const Q=Object.fromEntries(D.questions.map(q=>[q.qid,q]));const R=Object.fromEntries(D.responses.map(r=>[r.qid,r]));const U=Object.fromEntries(D.units.map(u=>[u.unit_id,u]));
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 document.getElementById('sub').textContent=`Run ${D.run} · ${D.witnesses.length} released witnesses · ${D.vfrds.length} validated FRDs · ${D.questions.length} questions`;
-const tabs={Report:showReport,Requirements:showReq,Evidence:showP,Cruxes:showCrux,Coverage:showCov,Witnesses:showW,FRDs:showF,Questions:showQ,Metrics:showM};
+const tabs={Report:showReport,Reading:showReading,Requirements:showReq,Evidence:showP,Cruxes:showCrux,Coverage:showCov,Witnesses:showW,FRDs:showF,Questions:showQ,Metrics:showM};
 const nav=document.getElementById('nav');for(const t in tabs){const b=document.createElement('button');b.textContent=t;b.onclick=()=>{[...nav.children].forEach(x=>x.classList.remove('on'));b.classList.add('on');tabs[t]()};nav.appendChild(b)}nav.children[0].click();
 function M(h){document.getElementById('main').innerHTML=h}
 function hide(){document.getElementById('detail').style.display='none'}
 function detail(h){document.getElementById('dbody').innerHTML=h;document.getElementById('detail').style.display='block'}
 function wl(id){return `<a onclick="openW('${id}')" class="k">${esc(id)}</a>`}
 function showReport(){M(`<div class="card"><pre>${esc(REPORT)}</pre></div>`)}
+function progressText(m){m=m||{};return `${m.pairs_decided||0} decided of ${m.pairs_planned||0} selected pairs; ${m.pairs_missing_both||0} not judged by either pass; ${m.pairs_one_pass||0} one-pass only; ${m.pairs_review||0} awaiting review; ${m.pairs_excluded_quotation||0} quotation-quarantined (overlaps other counts); ${m.pairs_not_selected||0} additional eligible pairs not selected. Selected pairs are not an exhaustive corpus search.`}
+function showReading(){M((D.reading_packets||[]).map(p=>`<div class="card"><h2>${esc(p.hypothesis_id)} — ${esc(p.title)}</h2><p class="mut">${esc(p.coverage_status.replaceAll('_',' '))} · ${p.complete?'complete reading set':'partial reading'}</p><p>${esc(p.recommendation_reason)}</p>${Object.keys(p.quote_quarantine||{}).length?`<p class="warn"><b>Quotation review required:</b> ${Object.entries(p.quote_quarantine).map(([w,q])=>esc(w+' / '+q.vfrd_id+': '+q.reason)).join(' | ')}</p>`:''}${(p.stale_prerequisites||[]).length?`<p class="warn"><b>STALE INPUTS — INSPECTION ONLY:</b> ${p.stale_prerequisites.map(esc).join(', ')}</p>`:''}${p.recommended.map(w=>`<blockquote>${esc(w.source_quote||w.text)}</blockquote><small class="mut">${esc(w.source_file)} · ${esc(w.locator)}</small>`).join('')}${(p.assumptions.length||p.contrary_assumed_not_to_transfer.length)?`<p class="warn"><b>Complete only with named assumptions:</b> ${p.assumptions.map(a=>esc(a.assumption)).concat(p.contrary_assumed_not_to_transfer.map(a=>esc(a.transfer))).join(' | ')}</p>`:''}<h4>Support by part</h4>${p.slots.map(s=>`<div><b>${esc(s.slot_id)} — ${esc(s.status.replaceAll('_',' '))}</b><p class="mut">${esc(progressText(s.matching_progress))}</p>${s.best.map(w=>`<div>${wl(w.witness_id)}<blockquote>${esc(w.source_quote||w.text)}</blockquote></div>`).join('')}${s.partial.map(w=>`<div class="warn">partial ${wl(w.witness_id)}: ${esc(w.text)}</div>`).join('')}</div>`).join('')}</div>`).join('')||'<p class="mut">No reading packet.</p>')}
 function showReq(){const RQ=D.requirements||{};let h='<p class="mut">Coverage sets and crux tests are decided against the units below, not against the hypothesis sentences. Read this before the coverage and crux results. It is computed from saved records: no model call, not an approval step, no effect on any result.</p>';
 for(const ax of D.frame.axes){for(const hy of ax.hypotheses){const v=RQ[hy.id];if(!v)continue;const by=Object.fromEntries(v.units.map(u=>[u.unit_id,u]));const c=v.counts;
 h+=`<div class="card"><h2>${esc(v.hypothesis_id)} <small class="mut">${esc(v.title)}</small></h2><p class="mut">${c.REQUIRED_SUPPORT} required · ${c.CONTEXTUAL_CONSTRAINT} constraint · ${c.ADVERSE_TEST} adverse-test · ${c.CORROBORATING_EXPECTATION} expected · ${c.EVALUATIVE_JUDGMENT} evaluative${v.rivals.length?' · the compiled theory the crux tests are run against when a witness of '+esc(v.rivals.join(', '))+' is tested':''}</p>
@@ -961,7 +1006,7 @@ ${(v.not_requirements.evaluative.length||v.not_requirements.inactive.length)?`<h
 ${(()=>{const g=v.diagnostics;const l=[];(g.required_units_without_an_option||[]).forEach(x=>l.push(esc(x)+' has no coverage option'));(g.required_units_anchored_on_the_same_words||[]).forEach(x=>l.push(esc(x.join(', '))+' are anchored on the same words'));(g.anchor_occurs_more_than_once||[]).forEach(a=>l.push('the anchor of '+esc(a.unit_id)+' occurs '+a.occurrences+' times; which one licensed the unit is NOT RECORDED'));(g.required_units_anchored_only_on_corroboration_or_falsification_text||[]).forEach(a=>l.push(esc(a.unit_id)+' is a requirement anchored only on “'+esc(a.part)+'” text'));(g.required_units_with_an_anchor_under_six_words||[]).forEach(a=>l.push(esc(a.unit_id)+' is anchored on '+a.words+' words'));return l.length?'<h4>Worth a look</h4><p class="mut">Mechanical hints; none changes a result.</p><ul>'+l.map(x=>'<li>'+x+'</li>').join('')+'</ul>':''})()}</div>`}}
 M(h||'<p class="mut">No requirements record.</p>')}
 function wit(w){return `${wl(w.witness_id)}${w.relation?` <small class="mut">${esc(w.relation)} · ${esc(w.basis)}</small>`:''}<blockquote>${esc(w.text)}</blockquote><small class="mut">${esc(w.source_file)}${w.locator?' · '+esc(w.locator):''}</small>`}
-function showP(){M((D.packets||[]).map(p=>`<div class="card"><h2>${esc(p.hypothesis_id)} <small class="mut">${esc(p.title)}</small></h2><p class="mut">Axis ${esc(p.axis_id)} (${esc(p.approval)}) · coverage ${esc(p.coverage_status)} · required parts established ${esc(p.required_covered)}${p.allocation!=null?' · allocation '+esc(p.allocation):''}</p><p>${esc(p.statement)}</p>
+function showP(){M((D.packets||[]).map(p=>`<div class="card"><h2>${esc(p.hypothesis_id)} <small class="mut">${esc(p.title)}</small></h2><p class="mut">Axis ${esc(p.axis_id)} (${esc(p.approval)}) · coverage ${esc(p.coverage_status.replaceAll('_',' '))} · required parts established ${esc(p.required_covered)}${p.allocation!=null?' · allocation '+esc(p.allocation):''}</p><p>${esc(p.statement)}</p>
 <h4>Controlling claims</h4>${p.controlling.length?p.controlling.map(c=>`<div><span class="k">${esc(c.unit_id)}</span> ${esc(c.unit_text)}${c.witnesses.map(wit).join('')}</div>`).join(''):'<p class="mut">none</p>'}
 <h4>Strongest objections</h4>${p.objections.length?p.objections.slice(0,5).map(o=>`<div><span class="tag bad">${esc(o.kind)}</span> <span class="k">${esc(o.unit_id)}</span> ${esc(o.unit_text)}${o.conditional?' <span class="mut">counts against this if the finding transfers: '+esc(o.transfer)+'</span>':''}${wit(o)}</div>`).join(''):'<p class="mut">none found among judged pairs</p>'}
 <h4>Material qualifications</h4>${p.qualifications.length?p.qualifications.map(q=>`<div><span class="k">${esc(q.unit_id)}</span> ${esc(q.unit_text)} — supported by ${q.supported_by.map(w=>wl(w.witness_id)).join(', ')||'<span class="warn">no witness</span>'}${q.contradicted_by.length?' · contradicted by '+q.contradicted_by.map(w=>wl(w.witness_id)).join(', '):''}${(q.contradicted_if_transferred||[]).length?' · counts against this if the finding transfers: '+q.contradicted_if_transferred.map(w=>wl(w.witness_id)+' ('+esc(w.transfer)+')').join(', '):''}${(q.outside_scope||[]).length?' · outside the scope of this hypothesis: '+q.outside_scope.map(w=>wl(w.witness_id)).join(', '):''}</div>`).join(''):'<p class="mut">none stated</p>'}
@@ -969,7 +1014,7 @@ function showP(){M((D.packets||[]).map(p=>`<div class="card"><h2>${esc(p.hypothe
 function showCrux(){const c=D.crux.candidates||[];const g=D.crux.diagnostic_witnesses||[];
 M(`<h2>Crux candidates (${c.length})</h2>`+(c.length?c.map(x=>`<div class="card">${wl(x.witness_id)} <span class="tag">home ${esc(x.home)}</span> defeats ${x.defeats.map(r=>`<span class="tag bad">${esc(r)}</span>`).join('')}${(x.defeats_only_with_assumptions||[]).length?' <span class="tag">only if a transfer holds: '+esc(Object.values(x.assumptions||{}).flat().map(a=>a.assumption).join(' | '))+'</span>':''}<blockquote>${esc((W[x.witness_id]||{}).text)}</blockquote></div>`).join(''):'<p class="mut">None. See Coverage for uncovered required units.</p>')+
 `<h2>Diagnostic witnesses — extended review (${g.length})</h2>`+g.slice(0,80).map(x=>`<div class="card">${wl(x.witness_id)} <span class="tag">supports ${esc(x.home)}</span><span class="tag bad">vs ${esc(x.rival)}</span><div class="mut">T1: ${(x.t1_certificate.conflicting_rule_bundle||[]).map(h=>esc(h.unit_id+' '+h.relation)).join('; ')}</div><blockquote>${esc((W[x.witness_id]||{}).text)}</blockquote></div>`).join(''))}
-function showCov(){let h='';for(const ax of D.frame.axes){h+=`<h2>Axis ${esc(ax.axis_id)} <small class="mut">${esc(ax.approval)}</small></h2><p>${esc(ax.question)}</p>`;for(const hy of ax.hypotheses){const c=D.coverage[hy.id]||{};h+=`<div class="card"><b>${esc(hy.id)}</b> — <span class="${c.status=='COMPLETE'?'ok':'bad'}">${esc(c.status)}</span> · ${c.units_covered||0}/${(c.required_units||[]).length} required units covered · ${(c.sets||[]).length} sets <small>${esc(c.search_status||'')}</small><p class="mut">${esc(hy.statement)}</p><table><tr><th>unit</th><th>type</th><th>options</th></tr>`;for(const u of D.units.filter(u=>u.hypothesis_id==hy.id)){const o=(c.options||{})[u.unit_id]||[];h+=`<tr><td><span class="k">${esc(u.unit_id)}</span><br>${esc(u.text)}${u.active?'':' <span class="warn">(inactive: '+esc(u.inactive_reason)+')</span>'}</td><td class="k">${esc(u.type)}</td><td>${u.type=='REQUIRED_SUPPORT'?(o.length?o.map(x=>x.witnesses.map(wl).join(' + ')).join('<br>'):'<span class="bad">uncovered</span>'):''}</td></tr>`}h+=`</table>`+((c.sets||[]).slice(0,5).map(s=>`<div class="mut">set ${esc(s.set_id)}: ${s.witnesses.map(wl).join(', ')}</div>`).join(''))+`</div>`}}M(h)}
+function showCov(){let h='';for(const ax of D.frame.axes){h+=`<h2>Axis ${esc(ax.axis_id)} <small class="mut">${esc(ax.approval)}</small></h2><p>${esc(ax.question)}</p>`;for(const hy of ax.hypotheses){const c=D.coverage[hy.id]||{};h+=`<div class="card"><b>${esc(hy.id)}</b> — <span class="${c.status=='COMPLETE'?'ok':'bad'}">${esc(c.status)}</span> · ${c.units_covered||0}/${(c.required_units||[]).length} required units covered · ${(c.sets||[]).length} sets <small>${esc(c.search_status||'')}</small><p class="mut">${esc(hy.statement)}</p><table><tr><th>unit</th><th>type</th><th>options</th></tr>`;for(const u of D.units.filter(u=>u.hypothesis_id==hy.id)){const slot=u.slot_id||u.unit_id;const o=((c.options||{})[slot]||[]).filter(x=>!x.licensed_by||!x.licensed_by.length||x.licensed_by.some(l=>l.leaf_unit_id===u.unit_id));h+=`<tr><td><span class="k">${esc(u.unit_id)}</span><br>${esc(u.text)}${u.active?'':' <span class="warn">(inactive: '+esc(u.inactive_reason)+')</span>'}</td><td class="k">${esc(u.type)}</td><td>${u.type=='REQUIRED_SUPPORT'?(o.length?o.map(x=>x.witnesses.map(wl).join(' + ')).join('<br>'):'<span class="bad">uncovered</span>'):''}</td></tr>`}h+=`</table>`+((c.sets||[]).slice(0,5).map(s=>`<div class="mut">set ${esc(s.set_id)}: ${s.witnesses.map(wl).join(', ')}</div>`).join(''))+`</div>`}}M(h)}
 function showW(){M(`<input id="f" placeholder="filter witnesses…" oninput="fw()"><div id="wl"></div>`);fw()}
 function fw(){const q=(document.getElementById('f').value||'').toLowerCase();document.getElementById('wl').innerHTML=Object.values(W).filter(w=>!q||JSON.stringify(w).toLowerCase().includes(q)).map(w=>`<div class="card">${wl(w.witness_id)} <span class="tag ${w.status=='RELEASED'?'ok':'warn'}">${esc(w.status)}</span>${w.ceiling_exception?'<span class="tag warn">ceiling exception</span>':''}<blockquote>${esc(w.text)}</blockquote><small class="mut">${esc(w.source_file)} · ${esc(w.qid)}</small></div>`).join('')}
 function showF(){M(D.vfrds.map(v=>`<div class="card"><a onclick="openF('${v.vfrd_id}')" class="k">${esc(v.vfrd_id)}</a> <span class="tag">${esc(v.verdict)}</span> <span class="tag ${v.quote_check&&v.quote_check.found?'ok':'bad'}">quote ${v.quote_check&&v.quote_check.found?'verified':'unverified'}</span><p>${esc(v.claim)}</p></div>`).join(''))}

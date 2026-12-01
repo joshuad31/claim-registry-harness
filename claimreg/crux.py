@@ -58,12 +58,14 @@ PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
 def compile_theory(hid: str, units: list[dict], cov: dict, incompat: list[dict],
                    constraint_kinds: dict | None = None) -> dict:
-    from .units import constraint_kind
-    mine = [u for u in units if u["hypothesis_id"] == hid and u.get("active")]
+    from .units import constraint_kind, slot_map
+    all_mine = [u for u in units if u["hypothesis_id"] == hid]
+    mine = [u for u in all_mine if u.get("active")]
     boundaries = [u["unit_id"] for u in mine if constraint_kind(u, constraint_kinds) == "BOUNDARY"]
     body = {
         "hypothesis_id": hid,
-        "required": [u["unit_id"] for u in mine if u["type"] == "REQUIRED_SUPPORT"],
+        "required": list(slot_map(all_mine)),
+        "slots": {s: [u["unit_id"] for u in leaves] for s, leaves in slot_map(all_mine).items()},
         # premise constraints only: what r assumes about the world.  Boundaries are listed apart.
         "constraints": [u["unit_id"] for u in mine if u["type"] == "CONTEXTUAL_CONSTRAINT"
                         and u["unit_id"] not in boundaries],
@@ -92,10 +94,50 @@ def _rel(rel, w, u):
     return r["final"]
 
 
+def _slot_leaves(th: dict, slot: str) -> list[str]:
+    return list((th.get("slots") or {}).get(slot) or [slot])
+
+
+def _slot_contradictions(w: str, th: dict, slot: str, rel: dict) -> tuple[list[dict], list[str]]:
+    """A slot conflicts only when every active leaf is contradicted; unjudged stays unknown."""
+    hits, unknown = [], []
+    for leaf in _slot_leaves(th, slot):
+        r = rel.get((w, leaf))
+        f = _rel(rel, w, leaf)
+        if f is None:
+            unknown.append(leaf)
+        elif f == "CONTRADICTS":
+            hits.append({"unit_id": slot, "leaf_unit_id": leaf, "unit_group": "required",
+                         "relation": f, "basis": r["basis"], "trace": r.get("trace", ""), **_conditional(r)})
+    return hits, unknown
+
+
+def _option_survives(w: str, option: dict, rel: dict, slot: str = ""):
+    """True/False when decided, None when every surviving license is unjudged."""
+    licenses = option.get("licensed_by") or [{"leaf_unit_id": option.get("unit_id") or slot}]
+    unknown = False
+    for license_rec in licenses:
+        leaf = license_rec.get("leaf_unit_id") or option.get("unit_id")
+        if not leaf:
+            continue
+        state = _rel(rel, w, leaf)
+        if state is None:
+            unknown = True
+        elif state != "CONTRADICTS":
+            return True
+    return None if unknown else False
+
+
 def test_t1(w: str, th: dict, rel: dict, missing_is_none: bool = False) -> tuple[str, dict]:
     hits, unknown, checked = [], [], []
-    for group, units in (("required", th["required"]), ("constraint", th["constraints"]),
-                         ("corroborating", th["corroborating"])):
+    for u in th["required"]:
+        slot_hits, slot_unknown = _slot_contradictions(w, th, u, rel)
+        checked.extend(_slot_leaves(th, u))
+        if len(slot_hits) == len(_slot_leaves(th, u)):
+            hits.extend(slot_hits)
+        elif slot_unknown:
+            unknown.extend(slot_unknown)
+    for group, units in (("constraint", th["constraints"]), ("corroborating", th["corroborating"])):
         for u in units:
             f = _rel(rel, w, u)
             checked.append(u)
@@ -142,8 +184,10 @@ def _arrangement(th: dict, units: list[str], options: dict, incompat: set, limit
     """Find one jointly valid arrangement of ``units`` from ``options`` by depth-first search.
 
     The search takes one option per required unit and drops a branch as soon as the witnesses chosen
-    so far violate a premise constraint or complete an approved incompatibility.  ``bounded`` is set
-    only when the node budget (``coverage.max_states``) is reached; an exhausted search that found
+    so far violate a premise constraint or complete an approved incompatibility, including a pair
+    inside one joint option.  Witness refcounts keep rollback branch-local when options share a
+    witness, and the complete union is revalidated before it becomes a certificate.  ``bounded`` is
+    set only when the node budget (``coverage.max_states``) is reached; an exhausted search that found
     nothing is a definite "no arrangement", which T2 needs in order to return FAIL rather than
     UNKNOWN.  Asking the coverage solver for its first set was exponential: it built every
     transversal before returning the first one.
@@ -157,75 +201,122 @@ def _arrangement(th: dict, units: list[str], options: dict, incompat: set, limit
                  {frozenset(p) for p in (th.get("incompatibilities") or [])} | set(incompat))
     budget = int(limits.get("max_states", 3000))
     # smallest option lists first: they prune the most and are cheapest to try
-    order = sorted(units, key=lambda u: (len(options.get(u, [])), units.index(u)))
+    order = sorted(units, key=lambda u: (len(pb.options.get(u, [])), units.index(u)))
+    ordered_opts = {u: sorted(pb.options.get(u, []), key=lambda o: (len(o.witnesses), o.option_id))
+                    for u in units}
+    # Index only distinct witness pairs, matching coverage's validity rule.  Looking up neighbours
+    # avoids scanning the whole accumulated union (or constructing frozensets) at every node.
+    neighbours: dict = {}
+    for pair in pb.incompatible:
+        if len(pair) == 2:
+            a, b = tuple(pair)
+            neighbours.setdefault(a, set()).add(b)
+            neighbours.setdefault(b, set()).add(a)
+    violators = set(pb.constraint_violators)
     chosen: dict = {}
+    counts: dict = {}
     ws: set = set()
     rejected: list = []
     nodes = 0
     bounded = False
 
-    def _conflict(extra) -> bool:
+    def _conflict(extra: set) -> bool:
         for w in extra:
-            if w in pb.constraint_violators:
+            if w in violators:
                 return True
-            for x in ws:
-                if frozenset((w, x)) in pb.incompatible:
+            for x in neighbours.get(w, ()):
+                if x != w and (x in ws or x in extra):
                     return True
         return False
+
+    def _valid_complete() -> bool:
+        """Independently validate the selected options, refcounts, union and certificate witness set."""
+        if len(chosen) != len(units) or any(u not in chosen for u in units):
+            return False
+        expected_counts: dict = {}
+        for u in units:
+            for w in set(chosen[u].witnesses):
+                expected_counts[w] = expected_counts.get(w, 0) + 1
+        union = set(expected_counts)
+        if union != ws or expected_counts != counts:
+            return False
+        if any(w in violators for w in union):
+            return False
+        for w in union:
+            if any(x in union for x in neighbours.get(w, ())):
+                return False
+        return True
 
     def _dfs(i: int) -> bool:
         nonlocal nodes, bounded
         if i == len(order):
-            return True
+            if _valid_complete():
+                return True
+            if len(rejected) < 5:
+                rejected.append({"witnesses": sorted(ws), "reason": "incomplete or invalid arrangement"})
+            return False
         u = order[i]
-        opts = sorted(options.get(u, []), key=lambda o: (len(o["witnesses"]), o["option_id"]))
-        for o in opts:
+        for o in ordered_opts[u]:
             nodes += 1
             if nodes > budget:
                 bounded = True
                 return False
-            add = set(o["witnesses"])
+            add = set(o.witnesses)
             if _conflict(add):
                 if len(rejected) < 5:
                     rejected.append({"witnesses": sorted(ws | add),
                                      "reason": "premise constraint or approved incompatibility"})
                 continue
             chosen[u] = o
-            ws.update(add)
+            for w in add:
+                counts[w] = counts.get(w, 0) + 1
+                ws.add(w)
             if _dfs(i + 1):
                 return True
             for w in add:
-                ws.discard(w)
+                counts[w] -= 1
+                if counts[w] == 0:
+                    del counts[w]
+                    ws.discard(w)
             chosen.pop(u, None)
         return False
 
     found = _dfs(0)
     if found:
         return {"found": True, "witnesses": sorted(ws),
-                "example": {u: chosen[u]["option_id"] for u in units}}
+                "example": {u: chosen[u].option_id for u in units}}
     return {"found": False, "bounded": bounded, "rejected": rejected}
 
 
 def test_t2(w: str, th: dict, rel: dict, incompat: set, missing_is_none: bool = False,
             limits: dict | None = None) -> tuple[str, dict]:
     limits = limits or {}
-    forbidden, blocked, rival_gaps, unknown = [], [], [], []
+    forbidden, blocked, rival_gaps, unknown, unknown_options = [], [], [], [], []
     truncated = th.get("options_truncated") or {}
     surviving: dict = {}
     for u in th["required"]:
-        f = _rel(rel, w, u)
-        if f is None:
-            unknown.append(u)
-        if f == "CONTRADICTS":
-            r = rel[(w, u)]
-            forbidden.append({"unit_id": u, "trace": r.get("trace", ""), "basis": r["basis"], **_conditional(r)})
+        slot_hits, slot_unknown = _slot_contradictions(w, th, u, rel)
+        if slot_unknown:
+            unknown.extend(slot_unknown)
+        if len(slot_hits) == len(_slot_leaves(th, u)):
+            forbidden.append({"unit_id": u, "conflicting_leaves": slot_hits,
+                              "trace": "; ".join(h.get("trace", "") for h in slot_hits),
+                              "basis": slot_hits[0]["basis"], **_conditional(slot_hits[0])})
             continue
         opts = th["options"].get(u, [])
         if not opts:
             rival_gaps.append(u)
             continue
-        surviving[u] = [o for o in opts if not any(frozenset((w, x)) in incompat for x in o["witnesses"])]
-        if not surviving[u]:
+        kept = []
+        for o in opts:
+            state = _option_survives(w, o, rel, u)
+            conflict = any(frozenset((w, x)) in incompat for x in o["witnesses"])
+            if state is None and not conflict:
+                unknown_options.append({"unit_id": u, "option_id": o["option_id"]})
+            if state is not False and not conflict:
+                kept.append(o)
+        surviving[u] = kept
+        if not surviving[u] and not any(x["unit_id"] == u for x in unknown_options):
             blocked.append({"unit_id": u, "options_removed": [o["option_id"] for o in opts],
                             "why": "every option contains a witness approved-incompatible with this witness"})
     base = {"rival_units_already_without_options": rival_gaps}
@@ -251,6 +342,9 @@ def test_t2(w: str, th: dict, rel: dict, incompat: set, missing_is_none: bool = 
                               "rival_has_no_valid_arrangement_regardless": True,
                               "why": "the rival's options cannot be combined into a valid arrangement with or "
                                      "without this witness; the witness removes nothing the rival had"}
+    if unknown_options:
+        return UNKNOWN, {**base, "kind": "T2_unknown", "unjudged_option_licenses": unknown_options,
+                         "why": "whether the witness contradicts an option's surviving license was not judged"}
     if blocked or (joint is not None and not joint["found"] and not joint.get("bounded")):
         cert = {"kind": "T2_cannot_be_accommodated", "required_units_forbidden": [],
                 "required_units_blocked_by_incompatibility": blocked, **base,
@@ -348,7 +442,10 @@ def crux_stage(ctx) -> dict:
         ctx.log(f"crux: completion matching judged {len(new)} additional witness-unit pairs")
         from .matching import write_review_packet
         write_review_packet(ctx)
-        if not any(r.get("final") in COMPLETE + ("CONTRADICTS",) for r in new):
+        assumption_gaps = set(ctx.cfg["coverage"].get("assume_gaps") or [])
+        if not any(r.get("final") in COMPLETE + ("CONTRADICTS",)
+                   or (r.get("final") == "PARTIALLY_COVERS" and r.get("gap_type") in assumption_gaps)
+                   for r in new):
             break
         from .coverage import coverage_stage
         coverage_stage(ctx)

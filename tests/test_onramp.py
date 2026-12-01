@@ -138,6 +138,8 @@ class OnrampTest(unittest.TestCase):
                 return 1
 
         with mock.patch.object(onramp, "check_header", lambda text: (True, "parsed")), \
+                mock.patch("claimreg.frame_gate.gate", return_value=(True, "")), \
+                mock.patch.dict("sys.modules", {"playwright": mock.MagicMock()}), \
                 mock.patch.object(onramp.subprocess, "Popen", FakeProc):
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):

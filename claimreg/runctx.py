@@ -87,6 +87,71 @@ def axis_folder_name(axis: dict, labels: dict | None = None) -> str:
     return f"AXIS-{axis['axis_id']}" + (f"__{slug}" if slug else "")
 
 
+def _folder_map(obj: dict, source: str) -> dict[str, str]:
+    rows = obj.get("axis_folders") or {}
+    if not isinstance(rows, dict):
+        raise ValueError(f"{source}.axis_folders must be an object mapping axis IDs to folder names")
+    out = {}
+    for axis, folder in rows.items():
+        if not isinstance(axis, str) or not isinstance(folder, str) or not folder:
+            raise ValueError(f"{source}.axis_folders contains an invalid axis/folder pair")
+        p = Path(folder)
+        if p.is_absolute() or len(p.parts) != 1 or folder in (".", "..", SHARED_FOLDER):
+            raise ValueError(f"{source}.axis_folders[{axis}] must name one folder inside the run")
+        out[axis] = folder
+    return out
+
+
+def reconcile_axis_folders(ctx: "RunContext", frame: dict) -> dict[str, str]:
+    """Resolve and persist stable axis ID -> folder identity.
+
+    A rename changes only the display name, never the folder. Runs made before the mapping was
+    introduced adopt their existing ``AXIS-<id>__<old slug>`` folder. Ambiguous legacy folders,
+    conflicting maps, and two axes claiming one folder are errors: never merge or overwrite records.
+    The frame and RUN-CONFIG carry the same map so either can recover the run's identity.
+    """
+    ids = [a["axis_id"] for a in frame.get("axes", [])]
+    if len(ids) != len(set(ids)):
+        raise ValueError("the frame contains duplicate axis IDs")
+    rc_map = _folder_map(ctx.run_config, "RUN-CONFIG.json")
+    fr_map = _folder_map(frame, "frame.json")
+    mapping = {**rc_map, **fr_map}
+    for axis in set(rc_map) & set(fr_map):
+        if rc_map[axis] != fr_map[axis]:
+            raise ValueError(f"axis {axis} has conflicting folder mappings in RUN-CONFIG.json and frame.json")
+    labels = (ctx.cfg.get("axes") or {}).get("labels") or {}
+    used: dict[str, str] = {}
+    for axis, folder in mapping.items():
+        if folder in used:
+            raise ValueError(f"axes {used[folder]} and {axis} both map to axis folder {folder}")
+        used[folder] = axis
+    original = dict(mapping)
+    for axis in frame.get("axes", []):
+        aid = axis["axis_id"]
+        if aid in mapping:
+            continue
+        preferred = axis_folder_name(axis, labels)
+        legacy = sorted(p.name for p in ctx.run_dir.glob(f"AXIS-{aid}__*") if p.is_dir())
+        legacy += [p.name for p in ctx.run_dir.glob(f"AXIS-{aid}") if p.is_dir()]
+        if len(legacy) > 1:
+            raise ValueError(f"axis {aid} has multiple legacy folders ({', '.join(legacy)}); cannot choose safely")
+        folder = legacy[0] if legacy else preferred
+        if folder in used:
+            owner = used[folder]
+            if owner == aid:
+                continue
+            raise ValueError(f"axis folder {folder} is claimed by both {owner} and {aid}")
+        mapping[aid] = folder
+        used[folder] = aid
+    if mapping != original:
+        write_json(ctx.run_dir / "RUN-CONFIG.json", {**ctx.run_config, "axis_folders": mapping})
+        if frame.get("axis_folders") != mapping:
+            write_json(ctx.p("frame", "frame.json"), {**frame, "axis_folders": mapping})
+            if ctx._frame is frame:
+                ctx._frame = {**frame, "axis_folders": mapping}
+    return {a: mapping[a] for a in ids}
+
+
 def axis_of_hypothesis(hid: str) -> str:
     return str(hid).split("-")[0]
 
@@ -176,11 +241,24 @@ class RunContext:
     def axis_dir(self, axis_id: str) -> Path:
         if axis_id == SHARED_FOLDER:
             return self.run_dir / SHARED_FOLDER
-        labels = (self.cfg.get("axes") or {}).get("labels") or {}
         for a in self.frame.get("axes", []):
             if a["axis_id"] == axis_id:
-                return self.run_dir / axis_folder_name(a, labels)
+                return self.run_dir / reconcile_axis_folders(self, self.frame)[axis_id]
         raise KeyError(f"no axis {axis_id} in the frame")
+
+    def select_axes(self, selected: str | list[str] | None = None) -> list[str]:
+        """Validate an axis selection by stable ID (never by its display name or folder)."""
+        wanted = [selected] if isinstance(selected, str) else list(selected or [])
+        if not wanted:
+            try:
+                return self.axis_ids()
+            except FileNotFoundError:
+                return []             # a new run selects its axes when the frame is frozen
+        ids = self.axis_ids()
+        unknown = [a for a in wanted if a not in ids]
+        if unknown:
+            raise ValueError(f"unknown axis {', '.join(unknown)}; choose from {', '.join(ids)}")
+        return list(dict.fromkeys(wanted))
 
     def for_axis(self, axis_id: str) -> "AxisContext":
         return AxisContext(self, axis_id)
@@ -249,7 +327,8 @@ class RunContext:
                     src = alt
             man = {**man, "source_dir": str(src)}
             c = self.cfg["corpus"]
-            self._corpus = Corpus(man, c.get("chunk_words", 320), c.get("chunk_overlap_words", 40))
+            self._corpus = Corpus(man, c.get("chunk_words", 320), c.get("chunk_overlap_words", 40),
+                                  enforce_source_ceiling=not bool(c.get("allow_legacy_oversized_sources", False)))
         return self._corpus
 
     @property
@@ -315,15 +394,51 @@ class RunContext:
     def stage_state(self) -> dict:
         return read_json(self.p("control", "stage-state.json"), default={}) or {}
 
-    def set_stage(self, name: str, status: str, summary: dict | None = None) -> None:
+    def axis_stage_state(self, name: str, axis_ids: list[str] | None = None) -> dict:
+        """Effective per-axis stage records, falling back to the pre-axis-status record."""
+        rec = self.stage_state().get(name, {})
+        per = rec.get("axes") or {}
+        ids = axis_ids if axis_ids is not None else list(per)
+        return {a: per.get(a, rec) for a in ids}
+
+    def set_stage(self, name: str, status: str, summary: dict | None = None,
+                  axis_id: str | None = None) -> None:
         st = self.stage_state()
         rec = st.get(name, {})
         rec.update({"status": status, "updated": utcnow()})
         if status == "running":
             rec["started"] = utcnow()
-            rec.pop("stale", None)          # it is being redone with the current settings
+        if status == "done" and not rec.get("axes"):
+            rec.pop("stale", None)          # only a successful replacement supersedes stale output
         if summary is not None:
             rec["summary"] = summary
+        if axis_id is not None:
+            # Keep both the stable per-axis records and the whole-run summary older tools read.
+            old = rec.get("axes") or {}
+            ar = old.get(axis_id, {})
+            ar.update({"status": status, "updated": utcnow()})
+            if status == "running":
+                ar["started"] = utcnow()
+            if status == "done":
+                ar.pop("stale", None)
+            if summary is not None:
+                ar["summary"] = summary
+            rec["axes"] = {**old, axis_id: ar}
+            merged = {a: r.get("summary", {}) for a, r in rec["axes"].items()}
+            rec["summary"] = {**rec.get("summary", {}), **merged} if isinstance(rec.get("summary"), dict) else merged
+            stale_axes = {a: r["stale"] for a, r in rec["axes"].items() if r.get("stale")}
+            if stale_axes:
+                rec["stale"] = {"axes": stale_axes, "since": utcnow(),
+                                "because": sorted({why for s in stale_axes.values() for why in s.get("because", [])})}
+            else:
+                rec.pop("stale", None)
+            statuses = [r.get("status") for r in rec["axes"].values()]
+            if statuses and all(s == status for s in statuses):
+                rec["status"] = status
+            elif any(s in ("error", "budget", "waiting", "running", "partial") for s in statuses):
+                rec["status"] = next(s for s in ("error", "budget", "waiting", "running", "partial") if s in statuses)
+            else:
+                rec["status"] = "partial"
         st[name] = rec
         write_json(self.p("control", "stage-state.json"), st)
 

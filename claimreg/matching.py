@@ -24,7 +24,7 @@ import re
 
 from .llm.base import LLMRequest
 from .llm.jsonparse import as_list
-from .util import chunked, read_json, tokens, truncate_words, utcnow
+from .util import chunked, digest, read_json, tokens, truncate_words, utcnow
 
 RELATIONS = ("EQUIVALENT", "WITNESS_ENTAILS_UNIT", "UNIT_ENTAILS_WITNESS", "PARTIALLY_COVERS",
              "CONTRADICTS", "NO_SEMANTIC_RELATION", "ABSTAIN")
@@ -139,6 +139,9 @@ def norm_gap(g) -> str:
 
 def matching_texts(ctx) -> tuple[dict, dict, dict]:
     witnesses = ctx.load("witnesses", "05_released/witnesses.json", default=[]) or []
+    from .frd import witness_quote_quarantine
+    quarantined = witness_quote_quarantine(ctx, witnesses)
+    witnesses = [w for w in witnesses if w["witness_id"] not in quarantined]
     units = ctx.load("matching", "01_hypothesis-units/units.json", default=[]) or []
     tc = ctx.load("transcoding", "transcoded.json", default={}) or {}
     titems = {it["item_id"]: it for it in tc.get("items", [])}
@@ -152,6 +155,7 @@ def matching_texts(ctx) -> tuple[dict, dict, dict]:
         it = titems.get(u["unit_id"])
         utext[u["unit_id"]] = it["transcoded"] if it and it.get("status") == "PASS" else u["text"]
     meta = {"mode": tc.get("mode", "off"), "witness_items": len(wtext), "unit_items": len(utext),
+            "quarantined_witnesses": quarantined,
             "excluded_review": [k for k, it in titems.items() if it.get("status") == "REVIEW"]}
     return wtext, utext, meta
 
@@ -160,7 +164,9 @@ def eligible_witnesses(ctx) -> list[dict]:
     ws = ctx.load("witnesses", "05_released/witnesses.json", default=[]) or []
     tc = ctx.load("transcoding", "transcoded.json", default={}) or {}
     review = {it["item_id"] for it in tc.get("items", []) if it.get("status") == "REVIEW"}
-    return [w for w in ws if w["witness_id"] not in review]
+    from .frd import witness_quote_quarantine
+    quarantine = witness_quote_quarantine(ctx, ws)
+    return [w for w in ws if w["witness_id"] not in review and w["witness_id"] not in quarantine]
 
 
 def expand_synonyms(toks: set, groups: list) -> set:
@@ -233,6 +239,32 @@ def _hyp_brief(frame: dict, hid: str) -> str:
     return ""
 
 
+def _semantic_fingerprint(ctx, unit: dict, utext: str, wid: str, wtext: str, pas: str) -> str:
+    """Batch-independent identity of everything that gives a pair judgment meaning."""
+    role = "matcher_a" if pas == "a" else "matcher_b"
+    brief = _hyp_brief(ctx.frame, unit["hypothesis_id"])
+    tmpl = "match_a.md" if pas == "a" else "match_b.md"
+    system, user, _ = ctx.prompts.render(
+        tmpl, UNIT_ID=unit["unit_id"], UNIT_TYPE=unit["type"], HID=unit["hypothesis_id"],
+        UNIT_TEXT=utext, SATISFIED_BY=unit.get("satisfied_by", "") or "(not stated)",
+        HYP_BRIEF=brief, WITNESSES=_wlist([wid], {wid: wtext}))
+    provider_for = getattr(ctx.llm, "provider_for", None)
+    provider = provider_for(role) if provider_for else None
+    provider_cfg = getattr(provider, "cfg", {}) or {}
+    generation_identity = getattr(provider, "cache_identity", None)
+    effective = (generation_identity(LLMRequest(role=role, system=system, user=user, salt=f"pass-{pas}"))
+                 if callable(generation_identity) else getattr(provider, "identity", type(ctx.llm).__name__))
+    settings = {k: provider_cfg.get(k) for k in ("temperature", "max_output_tokens", "json_mode", "extra_body",
+                                               "thinking", "reasoning_effort", "top_p", "seed")}
+    body = {"unit_text": utext, "unit_type": unit.get("type"), "satisfied_by": unit.get("satisfied_by", ""),
+            "hypothesis_brief": brief,
+            "axis_scope": next((a.get("scope", "") for a in ctx.frame.get("axes", [])
+                                if a.get("axis_id") == unit.get("axis_id")), ""),
+            "witness_text": wtext, "system": system, "user": user, "pass": pas,
+            "model": effective, "settings": settings}
+    return digest(body, 24)
+
+
 def _pass_requests(ctx, unit: dict, wids: list[str], utexts: dict, wtexts: dict, stage_tag: str,
                    suffix: str, passes: tuple = ("a", "b")) -> list[tuple]:
     """The request(s) that ask pass A and/or pass B to judge ``wids`` against one unit."""
@@ -247,7 +279,9 @@ def _pass_requests(ctx, unit: dict, wids: list[str], utexts: dict, wtexts: dict,
         req = LLMRequest(role="matcher_a" if pas == "a" else "matcher_b", system=system, user=user,
                          tag=f"{stage_tag}:{pas}:{unit['unit_id']}:{suffix}", salt=f"pass-{pas}",
                          meta={"unit": unit, "unit_text": utexts[unit["unit_id"]],
-                               "witnesses": {w: wtexts[w] for w in order}, "pass": pas})
+                               "witnesses": {w: wtexts[w] for w in order}, "pass": pas,
+                                "semantic_fingerprints": {w: _semantic_fingerprint(
+                                    ctx, unit, utexts[unit["unit_id"]], w, wtexts[w], pas) for w in order}})
         out.append((pas, unit["unit_id"], order, req))
     return out
 
@@ -293,8 +327,10 @@ def run_passes(ctx, plan: list[tuple[dict, list[str]]], utexts: dict, wtexts: di
             jobs += _pass_requests(ctx, unit, batch, utexts, wtexts, stage_tag, str(bno))
     results = ctx.llm.call_many([j[3] for j in jobs])
     out: dict = {}
-    for (pas, uid, order, _), res in zip(jobs, results):
+    for (pas, uid, order, req), res in zip(jobs, results):
         _read_pass(out, pas, uid, order, res)
+        for wid in order:
+            out[(wid, uid)]["semantic_" + pas] = (req.meta.get("semantic_fingerprints") or {}).get(wid, "")
     rb = max(1, int(mcfg.get("reask_batch", 5)))
     reasked = 0
     for rnd in range(1, int(mcfg.get("reask_rounds", 2)) + 1):
@@ -311,9 +347,11 @@ def run_passes(ctx, plan: list[tuple[dict, list[str]]], utexts: dict, wtexts: di
                 jobs += _pass_requests(ctx, units[uid], batch, utexts, wtexts, stage_tag,
                                        f"reask{rnd}:{bno}", (pas,))
         results = ctx.llm.call_many([j[3] for j in jobs])
-        for (pas, uid, order, _), res in zip(jobs, results):
+        for (pas, uid, order, req), res in zip(jobs, results):
             before = sum(1 for w in order if out[(w, uid)].get(pas) == "MISSING")
             _read_pass(out, pas, uid, order, res)
+            for wid in order:
+                out[(wid, uid)]["semantic_" + pas] = (req.meta.get("semantic_fingerprints") or {}).get(wid, "")
             got = before - sum(1 for w in order if out[(w, uid)].get(pas) == "MISSING")
             reasked += got
             for w in order:
@@ -390,7 +428,9 @@ def combine(ctx, raw: dict, units: dict, utexts: dict, wtexts: dict, stage_tag: 
         u = units[uid]
         row = {"witness_id": wid, "unit_id": uid, "hypothesis_id": u["hypothesis_id"], "axis_id": u["axis_id"],
                "unit_type": u["type"], "a": rec.get("a"), "trace_a": rec.get("trace_a", ""),
-               "b": rec.get("b"), "trace_b": rec.get("trace_b", ""), "stage": stage_tag}
+               "b": rec.get("b"), "trace_b": rec.get("trace_b", ""), "stage": stage_tag,
+               "semantic_a": rec.get("semantic_a", ""), "semantic_b": rec.get("semantic_b", ""),
+               "key_a": rec.get("key_a", ""), "key_b": rec.get("key_b", "")}
         ga, gb = rec.get("gap_type_a", ""), rec.get("gap_type_b", "")
         if rec.get("a") == rec.get("b") and rec.get("a") not in ("MISSING",):
             row.update(final=rec["a"], basis="AGREED", trace=rec.get("trace_a", ""))
@@ -522,7 +562,37 @@ def qualify(ctx) -> dict:
     return {k: out[k] for k in ("fixtures", "pass_a_correct", "pass_b_correct", "unqualified_patterns")}
 
 
+def matching_progress(rows: list[dict]) -> dict:
+    """Scheduled rows are not completed judgments. Keep the denominators explicit."""
+    unique = {(r.get("witness_id"), r.get("unit_id")): r for r in rows}
+    counts = {"pairs_planned": len(unique), "pairs_with_any_judgment": 0,
+              "pairs_both_passes_judged": 0, "pairs_decided": 0,
+              "pairs_missing_both": 0, "pairs_one_pass": 0, "pairs_review": 0}
+    for row in unique.values():
+        basis = row.get("basis", "")
+        has_a = row.get("a") not in (None, "", "MISSING")
+        has_b = row.get("b") not in (None, "", "MISSING")
+        # Old records sometimes omit pass fields; their recorded decision basis still
+        # distinguishes completed agreement from missing or provisional answers.
+        if not has_a and not has_b and basis in ("AGREED", "MODEL_ADJUDICATED", "DISPUTED", "UNQUALIFIED_MATCHER"):
+            has_a = has_b = True
+        elif not has_a and not has_b and basis == "ONE_PASS_ONLY":
+            has_a = True
+        human = basis == "HUMAN"
+        counts["pairs_with_any_judgment"] += bool(has_a or has_b or human)
+        counts["pairs_both_passes_judged"] += bool(has_a and has_b)
+        counts["pairs_missing_both"] += not (has_a or has_b or human)
+        counts["pairs_one_pass"] += bool(has_a != has_b and not human)
+        decided = row.get("final") not in (None, "", "ABSTAIN", "MISSING") and (human or (has_a and has_b))
+        counts["pairs_decided"] += bool(decided)
+        counts["pairs_review"] += bool((has_a and has_b or human) and not decided)
+    counts["pairs_assessed"] = counts["pairs_decided"]
+    return counts
+
+
 def match_stage(ctx) -> dict:
+    from .frd import assert_current_quotes
+    assert_current_quotes(ctx)
     mcfg = ctx.cfg["matching"]
     wtexts_all, utexts, meta = matching_texts(ctx)
     elig = {w["witness_id"] for w in eligible_witnesses(ctx)}
@@ -547,14 +617,42 @@ def match_stage(ctx) -> dict:
         wids = sorted(wtexts) if exhaustive else shortlist(u, utexts[uid], wtexts, kk, mcfg.get("synonyms"))
         wids = sorted(set(wids) | set(routed.get(uid, ())))
         plan.append((u, wids))
-    raw = run_passes(ctx, plan, utexts, wtexts, "match")
+    # Reuse a pair only when both original request keys still match. The key covers the
+    # rendered prompts (therefore witness/leaf text, scope, satisfied_by and type), model
+    # identity, settings and pass salt. Grouping changes never invalidate pair judgments.
+    previous = {(r.get("witness_id"), r.get("unit_id")): r
+                for r in (ctx.load("matching", "03_match-records/relations.json", default=[]) or [])}
+    reusable, remaining = {}, []
+    for u, wids in plan:
+        todo = []
+        for wid in wids:
+            old = previous.get((wid, u["unit_id"]), {})
+            keys = {pas: _semantic_fingerprint(ctx, u, utexts[u["unit_id"]], wid, wtexts[wid], pas)
+                    for pas in ("a", "b")}
+            if (old.get("semantic_a") and old.get("semantic_b") and old.get("a") not in (None, "MISSING")
+                    and old.get("b") not in (None, "MISSING")
+                    and old.get("semantic_a") == keys["a"] and old.get("semantic_b") == keys["b"]):
+                reusable[(wid, u["unit_id"])] = {"a": old["a"], "b": old["b"],
+                                                 "trace_a": old.get("trace_a", ""), "trace_b": old.get("trace_b", ""),
+                                                 "key_a": old["key_a"], "key_b": old["key_b"],
+                                                 "semantic_a": old["semantic_a"], "semantic_b": old["semantic_b"],
+                                                 "gap_type_a": old.get("gap_type_a", ""), "gap_type_b": old.get("gap_type_b", ""),
+                                                 "gap_a": old.get("gap_a", ""), "gap_b": old.get("gap_b", "")}
+            else:
+                todo.append(wid)
+        if todo:
+            remaining.append((u, todo))
+    fresh = run_passes(ctx, remaining, utexts, wtexts, "match") if remaining else {}
+    raw = {**reusable, **fresh}
     rows = combine(ctx, raw, units, utexts, wtexts, "match")
     assessed = {(r["witness_id"], r["unit_id"]) for r in rows}
     not_assessed = len(units) * len(wtexts) - len(assessed)
     ctx.save("matching", "03_match-records/relations.json", rows, "match-relations")
     disputes = [r for r in rows if r["basis"] != "AGREED"]
     ctx.save("matching", "04_disagreements-and-review/disputes.json", disputes, "match-disputes")
-    summary = {"units": len(units), "witnesses": len(wtexts), "pairs_assessed": len(rows),
+    summary = {"units": len(units), "witnesses": len(wtexts), **matching_progress(rows),
+               "pairs_eligible": len(units) * len(wtexts),
+               "pairs_reused_by_semantic_input_key": len(reusable),
                "pairs_not_assessed_prefilter": not_assessed, "exhaustive": exhaustive,
                "agreed": sum(1 for r in rows if r["basis"] == "AGREED"),
                "model_adjudicated": sum(1 for r in rows if r["basis"] == "MODEL_ADJUDICATED"),
@@ -649,7 +747,13 @@ def rejected_human_decisions(ctx) -> list[dict]:
     return out
 
 
-def relations_index(ctx) -> dict:
+def relations_index(ctx, *, audit_recorded: bool = False) -> dict:
+    """Current usable relations, or explicitly the historical record for forensic verification.
+
+    ``audit_recorded`` does not license fresh coverage, matching, or reports. A verifier
+    checks whether saved certificates follow saved judgments and separately rechecks the
+    source quotations; absent third-party sources must not erase that historical record.
+    """
     rows = ctx.load("matching", "03_match-records/relations.json", default=[]) or []
     idx = {(r["witness_id"], r["unit_id"]): r for r in rows}
     hd = human_decisions(ctx)
@@ -668,7 +772,11 @@ def relations_index(ctx) -> dict:
                 idx[(wid, uid)] = {"witness_id": wid, "unit_id": uid, "hypothesis_id": u["hypothesis_id"],
                                    "axis_id": u["axis_id"], "unit_type": u["type"], "final": d["relation"],
                                    "basis": "HUMAN", "trace": note, "stage": "human"}
-    return idx
+    if audit_recorded:
+        return idx
+    from .frd import witness_quote_quarantine
+    quarantine = witness_quote_quarantine(ctx)
+    return {key: row for key, row in idx.items() if key[0] not in quarantine}
 
 
 def write_review_packet(ctx) -> dict:

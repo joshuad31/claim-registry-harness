@@ -7,6 +7,8 @@ T2 depends on: an arrangement is found, none exists (a definite FAIL), or the no
 """
 from __future__ import annotations
 
+import itertools
+import random
 import sys
 import tempfile
 import time
@@ -33,6 +35,19 @@ def theory(units: int, options_per_unit: int, *, violator: str = "", incompat=()
     return th, opts
 
 
+def exhaustive_arrangement(th: dict, units: list[str], options: dict, incompat: set):
+    """Independent small-case oracle: try every option tuple and validate its whole union."""
+    pairs = {frozenset(p) for p in th.get("incompatibilities", [])} | set(incompat)
+    for selection in itertools.product(*(options[u] for u in units)):
+        ws = {w for o in selection for w in o["witnesses"]}
+        if any(w in th.get("constraint_violators", {}) for w in ws):
+            continue
+        if any(len(pair) == 2 and pair <= ws for pair in pairs):
+            continue
+        return selection, ws
+    return None
+
+
 class ArrangementSearchTests(unittest.TestCase):
     def test_finds_an_arrangement_quickly(self):
         th, opts = theory(6, 12)
@@ -54,6 +69,75 @@ class ArrangementSearchTests(unittest.TestCase):
         res = _arrangement(th, list(opts), opts, set(), {"max_states": 3000})
         self.assertFalse(res["found"])
         self.assertFalse(res["bounded"])
+
+    def test_incompatible_pair_inside_joint_option_is_rejected(self):
+        for frozen in (False, True):
+            with self.subTest(frozen=frozen):
+                th, opts = theory(1, 1)
+                opts["U0"][0].update(witnesses=["a", "b"], joint=True)
+                incompat = set()
+                if frozen:
+                    th["incompatibilities"] = [["a", "b"]]
+                else:
+                    incompat = {frozenset(("a", "b"))}
+                res = _arrangement(th, list(opts), opts, incompat, {"max_states": 3000})
+                self.assertFalse(res["found"])
+                self.assertFalse(res["bounded"])
+
+    def test_backtracking_keeps_witness_used_by_an_earlier_option(self):
+        th, opts = theory(3, 1)
+        th["constraint_violators"] = {"dead": ["C1"]}
+        opts["U0"][0]["witnesses"] = ["shared", "a"]
+        opts["U1"] = [
+            {"option_id": "O1-shared", "witnesses": ["shared", "b"], "joint": True},
+            {"option_id": "O1-alone", "witnesses": ["z"], "joint": False},
+        ]
+        # Keep U1 second in the search order (U0 has one option; U1 and U2 have two).
+        opts["U2"] = [
+            {"option_id": "O2-q", "witnesses": ["q"], "joint": False},
+            {"option_id": "O2-dead", "witnesses": ["dead"], "joint": False},
+        ]
+        incompat = {frozenset(("b", "q"))}
+        res = _arrangement(th, list(opts), opts, incompat, {"max_states": 3000})
+        self.assertTrue(res["found"])
+        self.assertEqual(res["example"], {"U0": "O0-0", "U1": "O1-alone", "U2": "O2-q"})
+        self.assertEqual(res["witnesses"], ["a", "q", "shared", "z"])
+
+    def test_random_small_cases_match_exhaustive_oracle(self):
+        rng = random.Random(20261115)
+        pool = [f"w{i}" for i in range(5)]
+        all_pairs = [frozenset(p) for p in itertools.combinations(pool, 2)]
+        for case in range(300):
+            units = [f"U{i}" for i in range(rng.randint(1, 4))]
+            opts = {}
+            for u in units:
+                opts[u] = []
+                for j in range(rng.randint(0, 3)):
+                    ws = rng.sample(pool, rng.randint(0, 3))
+                    opts[u].append({"option_id": f"{u}-O{j}", "witnesses": ws, "joint": len(ws) > 1})
+            pairs = set(rng.sample(all_pairs, rng.randint(0, 6)))
+            frozen = {p for p in pairs if rng.random() < 0.5}
+            th = {
+                "hypothesis_id": "H",
+                "constraint_violators": {w: ["C1"] for w in pool if rng.random() < 0.15},
+                "incompatibilities": [sorted(p) for p in frozen],
+            }
+            incompat = pairs - frozen
+            expected = exhaustive_arrangement(th, units, opts, incompat)
+            res = _arrangement(th, units, opts, incompat, {"max_states": 10000})
+            with self.subTest(case=case, options=opts):
+                self.assertEqual(res["found"], expected is not None)
+                self.assertFalse(res.get("bounded"))
+                if expected is not None:
+                    self.assertEqual(set(res["example"]), set(units))
+                    selected = []
+                    for u in units:
+                        selected.append(next(o for o in opts[u] if o["option_id"] == res["example"][u]))
+                    self.assertEqual(res["witnesses"], sorted({w for o in selected for w in o["witnesses"]}))
+                    self.assertTrue(all(o in opts[u] for u, o in zip(units, selected)))
+                    ws = {w for o in selected for w in o["witnesses"]}
+                    self.assertFalse(any(w in th["constraint_violators"] for w in ws))
+                    self.assertFalse(any(len(p) == 2 and p <= ws for p in pairs))
 
     def test_node_budget_returns_bounded_not_fail(self):
         th, opts = theory(2, 2)

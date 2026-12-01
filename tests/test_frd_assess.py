@@ -1,7 +1,9 @@
 """The preliminary evaluation of the validated FRDs, and the researcher's stop after it."""
+import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -54,6 +56,27 @@ class ArithmeticTest(unittest.TestCase):
         self.assertEqual([r["home_axis"] for r in rows], ["A1", "A1", "A2"])
         with self.assertRaises(ValueError):
             fa.combined_rows({"A1": [frd(1)], "A2": [frd(1)]})
+
+
+class AllocationValidationTest(unittest.TestCase):
+    def parse(self, vec):
+        payload = {"allocations": {"A1": vec}}
+        res = SimpleNamespace(text="```json\n" + json.dumps(payload) + "\n```", parse_error="")
+        return fa._parse(res, ["A1-H1", "A1-H2", "A1-H3"], 64, "A1", "test")
+
+    def test_boolean_numeric_string_and_unknown_ids_are_rejected(self):
+        for vec in ({"A1-H1": True, "A1-H2": 63},
+                    {"A1-H1": "22", "A1-H2": 21, "A1-H3": 21},
+                    {"A1-H1": 22, "A1-H2": 21, "A1-H3": 21, "A1-H4": 0}):
+            with self.subTest(vec=vec):
+                data, problems = self.parse(vec)
+                self.assertEqual(data, {})
+                self.assertTrue(problems)
+
+    def test_missing_hypothesis_is_rejected(self):
+        data, problems = self.parse({"A1-H1": 32, "A1-H2": 32})
+        self.assertEqual(data, {})
+        self.assertTrue(problems)
 
 
 class FrdAssessPipelineTest(unittest.TestCase):

@@ -260,7 +260,7 @@ _QUOTE_MAP = {
     # They carry no semantic content for a verbatim check, so drop them.
     '"': "",
 }
-_STRIP_MD = re.compile(r"[*`#>|\\]")
+_STRIP_MD = re.compile(r"[*`#|\\]")
 _PUNCT_SPACE = re.compile(r"\s*([,.;:()\[\]{}%/=<>+-])\s*")
 
 

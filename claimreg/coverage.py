@@ -68,6 +68,7 @@ class Option:
     relation: str
     joint: bool = False
     assumption: str = ""       # non-empty: a conditional option; this is what has to be granted
+    licensed_by: tuple = ()    # leaf id, relation, basis, gap details for every license of this option
 
 
 @dataclass
@@ -80,6 +81,7 @@ class Problem:
     # witness -> contrary findings against a premise that hold only under a transfer of scope; these
     # never invalidate a set, they become an assumption of every set the witness is in
     conditional_hits: dict[str, list[dict]] = field(default_factory=dict)
+    unknown_slots: tuple = ()
 
 
 NO_TRANSFER_TEXT = "the finding transfers to the scope this constraint is about"
@@ -89,10 +91,16 @@ def build_problem(hid: str, units: list[dict], rel: dict, groups: list[dict], in
                   veto: bool = True, max_options: int = 12, assume_gaps: tuple = (),
                   constraint_kinds: dict | None = None, transfer_conflict: str = "reject"
                   ) -> tuple[Problem, dict]:
-    from .units import constraint_kind
-    mine = [u for u in units if u["hypothesis_id"] == hid and u.get("active")]
-    req = [u["unit_id"] for u in mine if u["type"] == "REQUIRED_SUPPORT"]
-    cons = [u["unit_id"] for u in mine if u["type"] == "CONTEXTUAL_CONSTRAINT"]
+    from .units import constraint_kind, required_for_coverage, slot_map, slot_of
+    mine = [u for u in units if u["hypothesis_id"] == hid]
+    active_mine = [u for u in mine if u.get("active")]
+    slots = slot_map(mine)
+    req = list(slots)
+    unknown_slots = tuple(s for s, leaves in slots.items()
+                          if any(u.get("grouping_unresolved") or u.get("slot_has_inactive_leaves") for u in leaves)
+                          or any(u["type"] == "REQUIRED_SUPPORT" and slot_of(u) == s
+                                 and u.get("required_for_coverage", True) and not u.get("active") for u in mine))
+    cons = [u["unit_id"] for u in active_mine if u["type"] == "CONTEXTUAL_CONSTRAINT"]
     boundaries = [u["unit_id"] for u in mine if constraint_kind(u, constraint_kinds) == "BOUNDARY"]
     premises = [c for c in cons if c not in boundaries]
     # contradictions of constraints, sorted into: hard (premise, same scope), conditional (premise,
@@ -117,31 +125,52 @@ def build_problem(hid: str, units: list[dict], rel: dict, groups: list[dict], in
     truncated = {}
     conflicts = []
     for uid in req:
-        lst = []
+        leaves = slots.get(uid, [])
+        leaf_ids = {u["unit_id"] for u in leaves}
+        merged: dict[tuple, dict] = {}
+
+        def add(ws, relation, license_rec, assumption=""):
+            ws = tuple(sorted(ws))
+            key = (ws, assumption)
+            row = merged.setdefault(key, {"witnesses": ws, "relation": relation,
+                                          "assumption": assumption, "joint": len(ws) > 1,
+                                          "licensed_by": []})
+            if license_rec not in row["licensed_by"]:
+                row["licensed_by"].append(license_rec)
+            # An unconditional license must never be hidden by a conditional duplicate.
+            if relation in COMPLETE or relation == "JOINTLY_SUFFICIENT":
+                row["relation"], row["assumption"] = relation, ""
+
         for (w, x), r in sorted(rel.items()):
-            if x == uid and r["final"] in COMPLETE:
-                lst.append(Option(make_id("OPT", {"u": uid, "w": [w]}), uid, (w,), r["final"]))
+            if x in leaf_ids and r["final"] in COMPLETE:
+                add((w,), r["final"], {"leaf_unit_id": x, "relation": r["final"],
+                                       "basis": r.get("basis", ""), "trace": r.get("trace", "")})
         for g in groups:
-            if g.get("approved") and g["unit_id"] == uid:
-                ws = tuple(sorted(g["witnesses"]))
-                lst.append(Option(make_id("OPT", {"u": uid, "w": list(ws)}), uid, ws, "JOINTLY_SUFFICIENT", True))
-        if not lst and assume_gaps:
+            if g.get("approved") and g.get("unit_id") in leaf_ids:
+                add(g["witnesses"], "JOINTLY_SUFFICIENT",
+                    {"leaf_unit_id": g["unit_id"], "relation": "JOINTLY_SUFFICIENT",
+                     "basis": g.get("basis", "APPROVED_GROUP"), "witnesses": list(g["witnesses"])})
+        if not merged and assume_gaps:
             brank = {"HUMAN": 0, "AGREED": 1, "MODEL_ADJUDICATED": 2}
-            cond = [(brank.get(r.get("basis"), 3), w, r) for (w, x), r in rel.items()
-                    if x == uid and r["final"] == "PARTIALLY_COVERS" and r.get("gap_type") in assume_gaps]
-            for _, w, r in sorted(cond, key=lambda t: (t[0], t[1])):
+            cond = [(brank.get(r.get("basis"), 3), w, x, r) for (w, x), r in rel.items()
+                    if x in leaf_ids and r["final"] == "PARTIALLY_COVERS" and r.get("gap_type") in assume_gaps]
+            for _, w, x, r in sorted(cond, key=lambda t: (t[0], t[1], t[2])):
                 asm = (r.get("gap") or r.get("trace") or "the finding transfers to the "
                        "scope this unit requires").strip()
                 if w in conditional and r.get("gap_type") == "SCOPE":
-                    conflicts.append({"reason": "TRANSFER_CONFLICT", "unit_id": uid, "witness_id": w,
-                                      "support_transfer": asm,
+                    conflicts.append({"reason": "TRANSFER_CONFLICT", "unit_id": uid, "leaf_unit_id": x,
+                                      "witness_id": w, "support_transfer": asm,
                                       "contrary": [{"constraint_id": h["constraint_id"], "transfer": h["transfer"]}
                                                    for h in conditional[w]],
                                       "option_offered": transfer_conflict == "flag"})
                     if transfer_conflict != "flag":
                         continue
-                lst.append(Option(make_id("OPT", {"u": uid, "w": [w], "c": 1}), uid, (w,), "PARTIALLY_COVERS",
-                                  assumption=asm))
+                add((w,), "PARTIALLY_COVERS", {"leaf_unit_id": x, "relation": r["final"],
+                                               "basis": r.get("basis", ""), "gap_type": r.get("gap_type", ""),
+                                               "gap": asm}, asm)
+        lst = [Option(make_id("OPT", {"u": uid, "w": list(v["witnesses"]), "c": bool(v["assumption"])}),
+                      uid, v["witnesses"], v["relation"], v["joint"], v["assumption"],
+                      tuple(v["licensed_by"])) for v in merged.values()]
         if len(lst) > max_options:
             rank = {"EQUIVALENT": 0, "WITNESS_ENTAILS_UNIT": 1, "JOINTLY_SUFFICIENT": 2}
             lst = sorted(lst, key=lambda o: (rank.get(o.relation, 3), len(o.witnesses), o.witnesses))
@@ -149,9 +178,10 @@ def build_problem(hid: str, units: list[dict], rel: dict, groups: list[dict], in
             lst = lst[:max_options]
         opts[uid] = lst
     inc = {frozenset((r["a"], r["b"])) for r in incompat if r.get("approved")}
-    return Problem(hid, req, opts, violators, inc, conditional), {
+    return Problem(hid, req, opts, violators, inc, conditional, unknown_slots), {
         "options_truncated": truncated, "constraints": cons, "boundaries": boundaries,
-        "outside_scope": outside, "transfer_conflicts": conflicts}
+        "outside_scope": outside, "transfer_conflicts": conflicts, "slots": slots,
+        "unknown_slots": list(unknown_slots)}
 
 
 def _valid(ws: set, pb: Problem) -> tuple[bool, str]:
@@ -228,6 +258,11 @@ def deletion_pass(pb: Problem, ws: set) -> tuple[set, list[dict]]:
 
 def solve(pb: Problem, max_states: int = 3000, max_sets: int = 200) -> dict:
     uncovered = [u for u in pb.required if not pb.options.get(u)]
+    if pb.unknown_slots:
+        return {"status": "NO_COMPLETE_COVERAGE", "sets": [],
+                "uncovered_units": sorted(set(uncovered) | set(pb.unknown_slots)),
+                "compilation_unknown": list(pb.unknown_slots), "search_status": "NOT_RUN",
+                "note": "Required compilation is unresolved for these slots; complete coverage is not certified."}
     if not pb.required:
         return {"status": "NO_REQUIRED_UNITS", "sets": [], "uncovered_units": [],
                 "search_status": "NOT_RUN", "note": "the hypothesis has no active REQUIRED_SUPPORT unit"}
@@ -374,9 +409,12 @@ def coverage_stage(ctx) -> dict:
                 "constraints": info["constraints"], "options_truncated": info["options_truncated"],
                 "options": {u: [{"option_id": o.option_id, "witnesses": list(o.witnesses),
                                  "relation": o.relation, "joint": o.joint,
+                                 "licensed_by": list(o.licensed_by),
                                  **({"assumption": o.assumption} if o.assumption else {})}
                                 for o in pb.options[u]]
                             for u in pb.required},
+                "slots": {u: [x["unit_id"] for x in leaves] for u, leaves in info["slots"].items()},
+                "compilation_unknown": info["unknown_slots"],
                 "constraint_violators": pb.constraint_violators,      # hard: a premise contradicted outright
                 "conditional_constraint_hits": pb.conditional_hits,   # a premise contradicted only if it transfers
                 "boundaries": info["boundaries"], "outside_scope": info["outside_scope"],

@@ -11,8 +11,17 @@ FINDING-SIZED VERSUS VERDICT-SIZED.
 HOW TO DECOMPOSE. A hypothesis sentence is usually a verdict resting on several premises. For each sentence of the hypothesis statement:
 1. Ask which separate empirical facts must be true for the sentence to hold. The hypothesis's own assumptions and the header's decisive-test questions (supplied below) name the links the human cares about, for example exposure, target, functional effect, timing, transfer between models, attribution, and who responds. Use them.
 2. Write one REQUIRED_SUPPORT unit per necessary fact, as a plain declarative proposition. State its scope inside the unit: the agent, the effect, and the population, species, model, tissue or exposure level that the hypothesis's own wording requires. Do not make the scope narrower than the hypothesis needs. When the hypothesis needs only that a capability or mechanism exists ("X can do Y"), write the unit so that one reported instance in a relevant model or in humans establishes it. When the hypothesis needs a fact about its own population, say so in the unit.
-3. When the hypothesis says that any ONE of several findings would do ("a mismatch in exposure, tissue, timing or ..."), write ONE unit that names the alternatives: "At least one of the following is reported: (a) ...; (b) ...; (c) ...". Never split alternatives into separate REQUIRED_SUPPORT units. Every REQUIRED_SUPPORT unit must be covered, so splitting would wrongly demand all of them.
-4. Whatever is still verdict-sized after this (sufficiency, coherence, "cannot distinguish", "not determined") is recorded as an EVALUATIVE_JUDGMENT unit. A hypothesis that says only that the evidence is insufficient or unresolved may have no REQUIRED_SUPPORT unit at all. That is correct: record its sentences as EVALUATIVE_JUDGMENT, and put any concrete finding it predicts (for example "no source reports tissue concentrations of X") under CORROBORATING_EXPECTATION.
+3. Conjunctions (A and B) become separate REQUIRED_SUPPORT leaves with different slot_id values. Alternatives explicitly licensed by the text (A or B) become separate short leaves sharing one slot_id; covering any one covers that slot. Never pack alternatives into one prose string. If the Boolean structure is uncertain, set grouping_unresolved=true and explain it; never guess a stricter connective.
+4. Whatever is still verdict-sized after this (sufficiency, coherence, "cannot distinguish", "not determined") is recorded as an EVALUATIVE_JUDGMENT unit. A hypothesis that says only that the evidence is insufficient or unresolved may have no REQUIRED_SUPPORT unit at all.
+
+CONTRASTS, DISCLAIMERS AND RESTATEMENTS.
+- Split "A rather than B" into A and the denial of B only when this sentence actually excludes B. "A, not merely B" and "not only B but also A" do not deny B; keep the relational statement or mark it unresolved. Never invent a denial.
+- A disclaimer such as "the hypothesis does not claim P" is a BOUNDARY, never REQUIRED_SUPPORT. A substantive absence claim such as "the text does not state P" remains a requirement and uses form ABSENCE.
+- A leaf that merely restates the hypothesis conclusion uses form STATED_OUTRIGHT and required_for_coverage=false unless the research question explicitly requires author endorsement. It remains matchable and visible.
+- A conditional, comparison or causal statement is one element. Do not split it. Anything deeper than AND-of-ORs stays one leaf with form COMPOUND and a reason.
+- Every leaf carries slot_id, form, sentence_number and derivation_rationale. The code computes slot_op; do not rely on it.
+- A fresh REQUIRED_SUPPORT leaf must explicitly supply slot_id, form, required_for_coverage, grouping_unresolved, a positive integer sentence_number, and a nonempty derivation_rationale. Missing fields are not permission for the harness to infer AND or OR. Every required code must appear in sentence_readings for that same sentence. ANY_OF codes share a slot; ALL_OF requires distinct slots. For a mixed expression such as A AND (B OR C), record ALL_OF for the sentence and a separate ANY_OF row for B/C's shared slot, using the same sentence number. Every multi-leaf slot needs an explicit ANY_OF row. A DISCLAIMER or VERDICT reading cannot contain required support codes.
+- If a sentence cannot be compiled faithfully, record NOT_COMPILED with a reason instead of silently omitting its commitment. The harness saves the diagnostic and stops for review after one revision. These structural checks do not establish that an interpretation is correct; preserve uncertainty rather than asserting a convenient connective.
 
 UNIT TYPES.
 - REQUIRED_SUPPORT - a finding-sized fact that must receive affirmative witness coverage before the hypothesis has complete coverage.
@@ -62,11 +71,12 @@ Return ONLY a JSON object:
 {
   "hypothesis_id": "{{HID}}",
   "units": [
-    {"code": "R1", "type": "REQUIRED_SUPPORT", "text": "", "serves": "", "source_quote": "", "evidence_terms": [""], "satisfied_by": ""},
+    {"code": "R1", "slot_id": "R1", "type": "REQUIRED_SUPPORT", "text": "", "form": "SINGLE", "required_for_coverage": true, "grouping_unresolved": false, "sentence_number": 1, "derivation_rationale": "", "serves": "", "source_quote": "", "evidence_terms": [""], "satisfied_by": ""},
     {"code": "C1", "type": "CONTEXTUAL_CONSTRAINT", "constraint_kind": "BOUNDARY or PREMISE", "text": "", "serves": "", "source_quote": "", "evidence_terms": [""], "satisfied_by": ""},
     {"code": "A1", "type": "ADVERSE_TEST", "text": "", "serves": "", "source_quote": "", "evidence_terms": [""], "satisfied_by": ""},
     {"code": "E1", "type": "CORROBORATING_EXPECTATION", "text": "", "serves": "", "source_quote": "", "evidence_terms": [""], "satisfied_by": ""},
     {"code": "J1", "type": "EVALUATIVE_JUDGMENT", "text": "", "serves": "", "source_quote": "", "evidence_terms": [], "satisfied_by": ""}
   ],
+  "sentence_readings": [{"sentence_number": 1, "reading": "SINGLE | ALL_OF | ANY_OF | CONTRAST | DISCLAIMER | VERDICT | NOT_COMPILED", "unit_codes": ["R1"], "note": "one-line reason"}],
   "notes": "anything the analyst should know about this representation"
 }

@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 
 from .corpus import find_quote
-from .units import constraint_kind
+from .units import constraint_kind, required_for_coverage
 from .util import atomic_write_text, norm_for_match, tokens, truncate_words, utcnow
 
 PARTS = (("statement", "Statement"), ("assumptions", "Assumptions and antecedents"),
@@ -165,7 +165,10 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                 if loc["occurrences"] > 1:
                     ambiguous.append({"unit_id": u["unit_id"], "occurrences": loc["occurrences"],
                                       "sentences": loc["sentences"]})
-                opts = (cov.get("options") or {}).get(u["unit_id"], [])
+                slot_id = u.get("slot_id", u["unit_id"])
+                slot_opts = (cov.get("options") or {}).get(slot_id, [])
+                opts = [o for o in slot_opts if not o.get("licensed_by")
+                        or any(x.get("leaf_unit_id") == u["unit_id"] for x in o["licensed_by"])]
                 row = status_of.get(u["unit_id"], {})
                 kind = constraint_kind(u, kinds)
                 uviews.append({
@@ -177,6 +180,11 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                     "status": row.get("status", "" if u.get("active") else "NOT_MATCHED"),
                     "active": bool(u.get("active")), "inactive_reason": u.get("inactive_reason", ""),
                     "derived_type": u.get("derived_type", ""),
+                    **({"slot_id": u.get("slot_id", u["unit_id"]), "slot_op": u.get("slot_op", "SINGLE"),
+                        "form": u.get("form", "SINGLE"), "flags": u.get("flags", []),
+                        "required_for_coverage": u.get("required_for_coverage", True),
+                        "grouping_unresolved": u.get("grouping_unresolved", False)}
+                       if u["type"] == "REQUIRED_SUPPORT" else {}),
                     "reading": reading_of(u.get("text", "")) if u["type"] == "REQUIRED_SUPPORT" else None,
                     "coverage": ({"strict_options": sum(1 for o in opts if not o.get("assumption")),
                                   "conditional_options": sum(1 for o in opts if o.get("assumption")),
@@ -185,7 +193,7 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                     # the compiler returns no reason for dividing a sentence as it did
                     "derivation_rationale": NOT_RECORDED})
             by_id = {u["unit_id"]: u for u in uviews}
-            req = [u for u in uviews if u["type"] == "REQUIRED_SUPPORT" and u["active"]]
+            req = [u for u in uviews if u["type"] == "REQUIRED_SUPPORT" and required_for_coverage(u)]
             # how the text was read
             conj = [{"sentence": s["n"], "units": [x for x in s["units"] if x in {u["unit_id"] for u in req}]}
                     for s in sentences]
@@ -193,6 +201,10 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
             alts = [{"unit_id": u["unit_id"], "alternatives": u["reading"]["alternatives"]}
                     for u in req if u["reading"]["reading"] == "ANY_OF"]
             unclear = [u["unit_id"] for u in req if u["reading"]["reading"] == "UNCLEAR"]
+            slot_groups = {}
+            for u in req:
+                slot_groups.setdefault(u.get("slot_id", u["unit_id"]), []).append(u["unit_id"])
+            rationales = sorted({u.get("derivation_rationale") for u in req if u.get("derivation_rationale")})
             # diagnostics: shown, never enforced
             same, seen = [], {}
             for u in req:
@@ -220,6 +232,10 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                      for u in req if 0 < len(u["anchor_quote"].split()) < 6]
             sets = cov.get("sets") or []
             first = sets[0] if sets else {}
+            unknown_slots = list(cov.get("compilation_unknown") or [])
+            required_slots = sorted(set(slot_groups) | set(unknown_slots))
+            unresolved = [u for u in uviews if u["type"] == "REQUIRED_SUPPORT"
+                          and u.get("required_for_coverage", True) and not u.get("active")]
             evaluative = [u for u in uviews if u["type"] == "EVALUATIVE_JUDGMENT"]
             out[hid] = {
                 "axis_id": ax.get("axis_id"), "hypothesis_id": hid, "title": h.get("title", ""),
@@ -231,23 +247,31 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                 "header_anchored_units": header_anchors, "unanchored_units": unanchored,
                 "units": uviews,
                 "how_read": {
-                    "solver_rule": "The solver requires every \"must be supported\" unit together (a conjunction); "
-                                   "alternatives inside one unit count as one requirement.",
+                    "solver_rule": "The solver requires every required slot together (AND); leaves sharing a "
+                                   "slot are alternatives (ANY ONE).",
                     "this_is": "how the text was compiled for the solver, not a finding that the text means it",
                     "conjunctions": conj, "alternatives": alts, "alternatives_unclear": unclear,
-                    "why_divided_this_way": NOT_RECORDED},
+                    "slot_groups": slot_groups,
+                    "why_divided_this_way": " | ".join(rationales) if rationales else NOT_RECORDED},
                 "not_requirements": {
                     "evaluative": [{"unit_id": u["unit_id"], "text": u["text"], "derived_type": u["derived_type"],
                                     "reason": u["inactive_reason"]} for u in evaluative],
                     "inactive": [{"unit_id": u["unit_id"], "type": u["type"], "text": u["text"],
                                   "reason": u["inactive_reason"]} for u in uviews
-                                 if not u["active"] and u["type"] != "EVALUATIVE_JUDGMENT"]},
+                                 if not u["active"] and u["type"] != "EVALUATIVE_JUDGMENT"],
+                    "unresolved": [{"unit_id": u["unit_id"], "text": u["text"],
+                                    "reason": u["inactive_reason"]} for u in unresolved]},
                 "coverage": {
                     "status": cov.get("status", ""), "sets": len(sets),
-                    "required": len(req),
-                    "covered_directly": sum(1 for u in req if u["coverage"]["strict_options"]),
-                    "covered_only_with_a_transfer": sum(1 for u in req if not u["coverage"]["strict_options"]
-                                                        and u["coverage"]["conditional_options"]),
+                    "required": len(required_slots),
+                    "compilation_unknown": unknown_slots,
+                    "covered_directly": sum(any(u["coverage"]["strict_options"] for u in req
+                                                 if u.get("slot_id", u["unit_id"]) == slot)
+                                             for slot in slot_groups),
+                    "covered_only_with_a_transfer": sum(
+                        not any(u["coverage"]["strict_options"] for u in req if u.get("slot_id", u["unit_id"]) == slot)
+                        and any(u["coverage"]["conditional_options"] for u in req
+                                if u.get("slot_id", u["unit_id"]) == slot) for slot in slot_groups),
                     "example_set": {"set_id": first.get("set_id", ""),
                                     "transfers_granted_for_support": first.get("assumptions", []),
                                     "contrary_findings_assumed_not_to_transfer":
@@ -278,6 +302,10 @@ def permits(v: dict) -> tuple[list[str], list[str]]:
     c = v["coverage"]
     ex = c["example_set"]
     n = c["required"]
+    if c.get("compilation_unknown"):
+        return (["Required compilation is unresolved for: " + ", ".join(c["compilation_unknown"])
+                 + ". This is not evidence that the hypothesis has no requirements; complete coverage is not certified."],
+                _DOES_NOT_MEAN)
     if not n:
         return (["This hypothesis has no finding-sized requirement of its own, so there is nothing for "
                  "witnesses to cover. It holds to the extent its rivals' required parts stay uncovered or "
@@ -378,13 +406,25 @@ def render_view(view: dict, frame: dict) -> str:
             for x in hr["alternatives_unclear"]:
                 L.append(f"- `{x}` may list alternatives in a form other than the prescribed one; for a person "
                          "to check.")
-            if c["REQUIRED_SUPPORT"] > 1:
-                L.append(f"- All {c['REQUIRED_SUPPORT'] - len(v['not_requirements']['inactive'])} active required "
-                         "units must be covered for complete coverage."
-                         if not v["not_requirements"]["inactive"] else
-                         "- Every active required unit must be covered for complete coverage.")
-            L += [f"- Why each sentence was divided as it was: {hr['why_divided_this_way']} (the unit compiler "
-                  "returns no rationale).", ""]
+            if v["coverage"]["required"]:
+                L.append(f"- Every one of the {v['coverage']['required']} required slots must have at least "
+                         "one covered licensed leaf for complete coverage.")
+            if v["coverage"].get("compilation_unknown"):
+                L.append("- **Compilation unresolved:** " + ", ".join(v["coverage"]["compilation_unknown"])
+                         + ". Complete coverage is not certified.")
+            rationale_note = "" if hr["why_divided_this_way"] != NOT_RECORDED else " (the unit compiler returns no rationale)"
+            L += [f"- Why each sentence was divided as it was: {hr['why_divided_this_way']}{rationale_note}.", ""]
+            for slot, leaf_ids in (hr.get("slot_groups") or {}).items():
+                if len(leaf_ids) > 1:
+                    L.append(f"- Slot `{slot}` was read as requiring ANY ONE of: " +
+                             ", ".join(f"`{x}`" for x in leaf_ids) + ".")
+            # Failed required compilation is an unresolved obligation, not a withdrawn requirement.
+            if v["not_requirements"].get("unresolved"):
+                L += ["#### Unresolved requirements", "",
+                      "These required leaves could not be compiled or anchored. They remain UNKNOWN and block complete coverage.", ""]
+                for u in v["not_requirements"]["unresolved"]:
+                    L.append(f"- `{u['unit_id']}` {u['text']} — {u['reason']}")
+                L.append("")
             # 5: not requirements
             nr = v["not_requirements"]
             if nr["evaluative"] or nr["inactive"]:
