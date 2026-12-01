@@ -27,16 +27,38 @@ def payload(units, reading="SINGLE", **kw):
             "unit_codes": [u["code"] for u in units], "note": "Explicit connective from the hypothesis."}], **kw}
 
 
+def review_pass(hid="A1-H1", reasoning="The requirements preserve the hypothesis."):
+    return {"hypothesis_id": hid, "verdict": "PASS",
+            "protected_properties": {k: "SAME" for k in (
+                "boolean_logic", "negation", "modality", "actor_action", "scope",
+                "added_obligations", "omitted_necessary_clauses", "anchor_applicability")},
+            "issues": [], "reasoning": reasoning}
+
+
+def review_issue(prop, problem, correction, hid="A1-H1", verdict="REVISE"):
+    out = review_pass(hid, "The proposal changes a protected property.")
+    out["verdict"] = verdict
+    out["protected_properties"][prop] = "CHANGED"
+    out["issues"] = [{"property": prop, "unit_codes": [], "problem": problem,
+                      "required_correction": correction}]
+    return out
+
+
 class CompilerFidelityTest(unittest.TestCase):
-    def context(self, statement, responses, api=True, finding_sized=True):
+    def context(self, statement, responses, api=True, finding_sized=True, reviews=None):
         self.saved, self.calls = {}, []
         values = list(responses)
+        review_values = list(reviews) if reviews is not None else []
 
         def answer(reqs):
             out = []
             for request in reqs:
                 self.calls.append(request)
-                value = values.pop(0) if len(values) > 1 else values[0]
+                if request.role == "unit_reviewer":
+                    value = (review_values.pop(0) if len(review_values) > 1 else
+                             review_values[0] if review_values else review_pass())
+                else:
+                    value = values.pop(0) if len(values) > 1 else values[0]
                 out.append(LLMResponse(text="{}", parsed=deepcopy(value),
                                        key=f"reply-{len(self.calls)}", model="scripted-api"))
             return out
@@ -97,6 +119,50 @@ class CompilerFidelityTest(unittest.TestCase):
         self.assertEqual(compilation["sentence_readings"][0]["reading"], "ANY_OF")
         self.assertEqual(compilation["call_key"], "reply-2")
         self.assertEqual(compilation["initial_call_key"], "reply-1")
+
+    def test_semantic_review_corrects_or_compiled_as_and(self):
+        bad = payload([leaf("R1", "Route A operates.", OR_TEXT, "A"),
+                       leaf("R2", "Route B operates.", OR_TEXT, "B")], "ALL_OF")
+        good = payload([leaf("R1", "Route A operates.", OR_TEXT, "choice"),
+                        leaf("R2", "Route B operates.", OR_TEXT, "choice")], "ANY_OF")
+        review = review_issue("boolean_logic", "OR was compiled as two mandatory slots.",
+                              "Put route A and route B leaves in one ANY_OF slot.")
+        summary = derive_units(self.context(OR_TEXT, [bad, good], reviews=[review, review_pass()]))
+        self.assertEqual(summary["revised_hypotheses"], ["A1-H1"])
+        units = self.saved["coverage-units.json"]
+        self.assertEqual(list(slot_map(units)), ["choice"])
+        record = self.saved["01_hypothesis-units/compilation.json"]["A1-H1"]["conformance_review"]
+        self.assertEqual(record["status"], "PASS")
+        self.assertEqual(record["initial"]["verdict"], "REVISE")
+        self.assertEqual(record["final"]["verdict"], "PASS")
+        self.assertEqual([r.role for r in self.calls],
+                         ["unit_deriver", "unit_reviewer", "unit_deriver", "unit_reviewer"])
+
+    def test_semantic_review_stops_persistent_negation_and_modality_change(self):
+        text = "The prince must not seize the people's inherited land."
+        bad = payload([leaf("R1", "The prince may seize the people's inherited land.", text)])
+        review = review_issue("negation", "The prohibition became permission.",
+                              "Preserve 'must not' and the prohibited action.")
+        review["protected_properties"]["modality"] = "CHANGED"
+        review["issues"].append({"property": "modality", "unit_codes": ["R1"],
+                                 "problem": "must not became may",
+                                 "required_correction": "Keep the prohibitive modality."})
+        with self.assertRaisesRegex(RuntimeError, "conformance review failed"):
+            derive_units(self.context(text, [bad, bad], reviews=[review, review]))
+        self.assertFalse(any(u["active"] for u in self.saved["coverage-units.json"]))
+        record = self.saved["01_hypothesis-units/compilation.json"]["A1-H1"]["conformance_review"]
+        self.assertEqual(record["status"], "REVIEW_REQUIRED")
+        self.assertEqual(record["final"]["verdict"], "REVISE")
+
+    def test_missing_semantic_review_fails_closed_after_one_correction(self):
+        good = payload([leaf("R1", "Route A operates.", OR_TEXT, "choice"),
+                        leaf("R2", "Route B operates.", OR_TEXT, "choice")], "ANY_OF")
+        with self.assertRaisesRegex(RuntimeError, "conformance review failed"):
+            derive_units(self.context(OR_TEXT, [good], reviews=[{}, {}]))
+        record = self.saved["01_hypothesis-units/compilation.json"]["A1-H1"]["conformance_review"]
+        self.assertEqual(record["status"], "REVIEW_REQUIRED")
+        self.assertTrue(record["final"]["problems"])
+        self.assertEqual(len([r for r in self.calls if r.role == "unit_reviewer"]), 2)
 
     def test_any_of_with_distinct_slots_is_rejected(self):
         data = payload([leaf("R1", "Route A operates.", OR_TEXT),

@@ -131,8 +131,10 @@ def _role(u: dict, kinds: dict) -> str:
 
 
 def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
-               header_text: str = "", constraint_kinds: dict | None = None) -> dict:
+               header_text: str = "", constraint_kinds: dict | None = None,
+               compilation: dict | None = None) -> dict:
     kinds = constraint_kinds or {}
+    compilation = compilation or {}
     led = (ledger or {}).get("hypotheses", {})
     all_hyp_text = {h["id"]: " ".join(str(h.get(k) or "") for k, _ in PARTS)
                     for ax in frame.get("axes", []) for h in ax.get("hypotheses", [])}
@@ -253,6 +255,8 @@ def build_view(frame: dict, units: list[dict], coverage: dict, ledger: dict,
                     "conjunctions": conj, "alternatives": alts, "alternatives_unclear": unclear,
                     "slot_groups": slot_groups,
                     "why_divided_this_way": " | ".join(rationales) if rationales else NOT_RECORDED},
+                "conformance_review": compilation.get(hid, {}).get("conformance_review") or {
+                    "status": "NOT_RECORDED", "reason": "no compiler conformance review saved"},
                 "not_requirements": {
                     "evaluative": [{"unit_id": u["unit_id"], "text": u["text"], "derived_type": u["derived_type"],
                                     "reason": u["inactive_reason"]} for u in evaluative],
@@ -418,6 +422,26 @@ def render_view(view: dict, frame: dict) -> str:
                 if len(leaf_ids) > 1:
                     L.append(f"- Slot `{slot}` was read as requiring ANY ONE of: " +
                              ", ".join(f"`{x}`" for x in leaf_ids) + ".")
+            review = v.get("conformance_review") or {}
+            final = review.get("final") or {}
+            L += ["#### Compiler conformance review", ""]
+            if review.get("status") == "PASS":
+                L.append(f"**PASS** — {final.get('reasoning') or 'no reasoning recorded'}")
+                if final.get("model"):
+                    L.append(f"Reviewer model: `{final['model']}`; call `{final.get('call_key', '')}`.")
+            elif review.get("status") == "REVIEW_REQUIRED":
+                L.append("**REVIEW REQUIRED — these units are not approved for matching.**")
+                L.append(f"Reviewer verdict: {final.get('verdict', review.get('status', 'INVALID'))}.")
+                if final.get("reasoning"):
+                    L.append(f"Reasoning: {final['reasoning']}")
+                for issue in final.get("issues") or []:
+                    L.append(f"- {issue.get('property', 'issue')} ({', '.join(issue.get('unit_codes') or []) or 'global'}): "
+                             f"{issue.get('problem', '')} Correction: {issue.get('required_correction', '')}")
+                for problem in final.get("problems") or []:
+                    L.append(f"- Review output problem: {problem}")
+            else:
+                L.append(f"**{review.get('status', 'NOT RECORDED')}** — {review.get('reason') or 'no review recorded'}")
+            L.append("")
             # Failed required compilation is an unresolved obligation, not a withdrawn requirement.
             if v["not_requirements"].get("unresolved"):
                 L += ["#### Unresolved requirements", "",
@@ -487,7 +511,8 @@ def write_view(ctx, coverage: dict, ledger: dict | None = None) -> dict:
     from .util import read_text
     header_text = read_text(hp) if hp.exists() else ""
     view = build_view(ctx.frame, units, coverage, ledger, header_text,
-                      dict(ctx.cfg["coverage"].get("constraint_kinds") or {}))
+                      dict(ctx.cfg["coverage"].get("constraint_kinds") or {}),
+                      ctx.load("matching", "01_hypothesis-units/compilation.json", default={}) or {})
     ctx.save("coverage", "HYPOTHESIS-REQUIREMENTS.json", view, "hypothesis-requirements")
     atomic_write_text(ctx.p("coverage", "HYPOTHESIS-REQUIREMENTS.md"), render_view(view, ctx.frame))
     return {h: {"sentences": len(v["sentences"]), "unmapped": len(v["unmapped_sentences"])}

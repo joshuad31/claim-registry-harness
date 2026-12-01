@@ -23,6 +23,7 @@ ROLES = [
     "frd_generator",         # query-response file -> candidate FRDs
     "frd_validator",         # blind source-only validation
     "unit_deriver",          # hypothesis -> coverage units
+    "unit_reviewer",         # independent hypothesis-to-requirements conformance review
     "dictionary_reviewer",   # contextual-sense review (language layer)
     "transcoder",            # controlled-English rewrite (language layer)
     "transcode_reviewer",    # blind original-vs-transcoded conformance review (language layer)
@@ -45,7 +46,7 @@ ROLES = [
 
 # A role the user did not route follows another role's routing instead of the global default.
 ROLE_FOLLOWS = {"frd_assessor": "assessor", "assessor_b": "assessor", "match_router": "matcher_a", "quest_manager": "coordinator", "quest_investigator": "investigator",
-                "transcode_reviewer": "witness_auditor",
+                "transcode_reviewer": "witness_auditor", "unit_reviewer": "unit_deriver",
                 "frame_gate": "assessor"}   # the coach (cr sign, the checkpoints) consults the model that scores the run
 
 DEFAULT_CONFIG: dict[str, Any] = {

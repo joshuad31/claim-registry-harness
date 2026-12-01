@@ -190,6 +190,14 @@ class ViewTest(unittest.TestCase):
         self.assertIn("unresolved", " ".join(view["complete_coverage"]["means"]).lower())
         self.assertIn("Unresolved requirements", render_view({"hypotheses": {"H1": view}}, frame))
 
+    def test_compiler_conformance_reasoning_is_shown(self):
+        compilation = {"H1": {"conformance_review": {"status": "PASS", "final": {
+            "reasoning": "AND/OR, negation and scope match the frozen hypothesis.",
+            "model": "review-model", "call_key": "review-key"}}}}
+        view = build_view(FRAME, UNITS, COVERAGE, LEDGER, compilation=compilation)
+        self.assertEqual(view["hypotheses"]["H1"]["conformance_review"]["status"], "PASS")
+        self.assertIn("AND/OR, negation and scope match", render_view(view, FRAME))
+
     def test_diagnostics_are_shown(self):
         d = self.v["diagnostics"]
         self.assertEqual(d["required_units_without_an_option"], ["H1-R4"])

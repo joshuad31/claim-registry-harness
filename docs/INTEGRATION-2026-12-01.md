@@ -68,3 +68,11 @@ Final suite log: `../../ChatGPT output/Integration-2026-12-01/integration-selfte
 - Reading slots with zero eligible witness pairs are `NOT_JUDGED`, not `UNCOVERED`; when all candidates are excluded by quotation checks, the more specific `QUOTATION_REVIEW_REQUIRED` status is retained.
 - Current quotation audits apply the configured `frd.quote_min_ratio`, and that threshold is part of the audit cache key so a configuration change cannot reuse an audit computed under the previous threshold.
 - Focused regression suite: **44 tests passed**. Full `python -B cr.py selftest`: **463 tests passed, 1 skipped** in 362.970 seconds. All 22 protected specification/personality hashes remain unchanged. No paid model calls were made.
+
+## Compiler-conformance review
+
+Fresh API compilations now receive an independent `unit_reviewer` conformance review before any downstream matching. The reviewer compares the controlling hypothesis, governing boundary, proposed units, quotations and computed slots across Boolean logic, negation, modality, actor/action, scope, added obligations, omitted clauses and anchor applicability.
+
+A non-PASS, missing, malformed or uncertain review permits one bounded compiler correction and one re-review. A second non-PASS stops the units stage, saves the review and reasoning in `01_hypothesis-units/compilation.json`, deactivates the proposed units, and prevents matching. The requirements view displays the final reviewer reasoning and issues. The reviewer follows `unit_deriver` routing unless explicitly routed separately.
+
+Focused compiler/review/pipeline regression suite: **61 tests passed**. Full `python -B cr.py selftest`: **471 tests passed, 1 skipped** in 366.317 seconds. All 22 protected specification/personality hashes remain unchanged. No paid model calls were made.

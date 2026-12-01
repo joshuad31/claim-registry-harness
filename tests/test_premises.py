@@ -36,6 +36,14 @@ def _compiler_output(units):
             "unit_codes": [u["code"] for u in units], "note": "One premise plus any evaluative restatement."}]}
 
 
+def _review_pass(hid):
+    return {"hypothesis_id": hid, "verdict": "PASS",
+            "protected_properties": {k: "SAME" for k in (
+                "boolean_logic", "negation", "modality", "actor_action", "scope",
+                "added_obligations", "omitted_necessary_clauses", "anchor_applicability")},
+            "issues": [], "reasoning": "The compiled premise preserves the hypothesis."}
+
+
 class VerdictLintTest(unittest.TestCase):
     def test_verdicts_are_flagged_and_findings_are_not(self):
         for t in ("The available pharmacological evidence supports a coherent causal explanation.",
@@ -72,6 +80,8 @@ class UnitRevisionTest(unittest.TestCase):
     def test_verdict_sized_units_get_one_revision(self):
         def script(req, prov):
             h = req.meta["hypothesis"]
+            if req.role == "unit_reviewer":
+                return _review_pass(h["id"])
             q = _quote(h)
             if "REVISION REQUESTED" not in req.user:
                 return _compiler_output([{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": q,
@@ -92,7 +102,10 @@ class UnitRevisionTest(unittest.TestCase):
 
     def test_a_unit_still_verdict_sized_after_revision_is_demoted_not_required(self):
         def script(req, prov):
-            return _compiler_output([{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": _quote(req.meta["hypothesis"]),
+            h = req.meta["hypothesis"]
+            if req.role == "unit_reviewer":
+                return _review_pass(h["id"])
+            return _compiler_output([{"code": "R1", "type": "REQUIRED_SUPPORT", "source_quote": _quote(h),
                                "text": "The available evidence supports a coherent explanation of the effect."}])
         ctx, units, summ = self.run_units(script)
         self.assertFalse(any(u["type"] == "REQUIRED_SUPPORT" for u in units))

@@ -157,7 +157,8 @@ def _load_all(ctx) -> dict:
             from .util import read_text
             hp = ctx.p("frame", "header.md")
             req = build_view(ctx.frame, list(d["units"].values()), d["coverage"], d["ledger"],
-                             read_text(hp) if hp.exists() else "", d["constraint_kinds"])
+                             read_text(hp) if hp.exists() else "", d["constraint_kinds"],
+                             ctx.load("matching", "01_hypothesis-units/compilation.json", default={}) or {})
         except Exception:  # noqa: BLE001 - a reading aid
             req = {}
     d["requirements"] = req or {}

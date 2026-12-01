@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from .compiler_review import correction_note, review_many
 from .corpus import find_quote
 from .header import all_hypotheses, hypothesis_text
 from .llm.base import LLMRequest
@@ -357,6 +358,70 @@ def derive_units(ctx) -> dict:
                     revised.append(h["id"])
     contract_errors = {h["id"]: _contract_problems(final_res[h["id"]], per_h[h["id"]])
                        for h in hyps} if api else {}
+
+    def review_payload(h):
+        data = final_res[h["id"]].parsed if final_res[h["id"]] and isinstance(final_res[h["id"]].parsed, dict) else {}
+        mine = per_h[h["id"]]
+        return {"hypothesis_text": hypothesis_text(h),
+                "payload": {"compiler_output": data,
+                            "computed_slots": {s: [u["unit_id"] for u in leaves]
+                                               for s, leaves in slot_map(mine).items()},
+                            "contract_problems": contract_errors.get(h["id"], [])}}
+
+    review_records = {h["id"]: {"status": "NOT_RUN", "reason": "deterministic/local compiler"} for h in hyps}
+    conformance_errors = {}
+    if api and not any(contract_errors.values()):
+        payloads = {h["id"]: review_payload(h) for h in hyps}
+        initial_reviews = review_many(ctx, hyps, payloads, defs)
+        final_reviews = dict(initial_reviews)
+        correction_reviews = {}
+        correction_problems = {}
+        todo = [h for h in hyps if not initial_reviews[h["id"]]["passed"]]
+        if todo:
+            responses = ctx.llm.call_many([
+                request(h, correction_note(initial_reviews[h["id"]], final_res[h["id"]].parsed)) for h in todo])
+            corrected = []
+            for h, res in zip(todo, responses):
+                second = _parse_units(h, res, anchor_text)
+                second_problems = problems(h, second, res)
+                correction_problems[h["id"]] = second_problems
+                attempts[h["id"]].append({"kind": "conformance_correction", "call_key": getattr(res, "key", ""),
+                                          "problems": second_problems})
+                if second and not second_problems:
+                    per_h[h["id"]] = second
+                    final_res[h["id"]] = res
+                    corrected.append(h)
+                    if h["id"] not in revised:
+                        revised.append(h["id"])
+            if corrected:
+                payloads = {h["id"]: review_payload(h) for h in corrected}
+                correction_reviews = review_many(ctx, corrected, payloads, defs,
+                                                 note="RE-REVIEW AFTER ONE BOUNDED CORRECTION.")
+                final_reviews.update(correction_reviews)
+        for h in hyps:
+            hid = h["id"]
+            final = final_reviews[hid]
+            review_records[hid] = {
+                "status": "PASS" if final["passed"] else "REVIEW_REQUIRED",
+                "initial": initial_reviews[hid],
+                "correction": {"attempted": hid in correction_problems,
+                               "compiler_problems": correction_problems.get(hid, []),
+                               "review": correction_reviews.get(hid)},
+                "final": final,
+            }
+            if not final["passed"]:
+                detail = list(final.get("problems") or [])
+                if final.get("reasoning"):
+                    detail.append(f"reviewer {final.get('verdict', 'INVALID')}: {final['reasoning']}")
+                detail.extend(f"{i.get('property', 'issue')}: {i.get('problem', 'review failed')}"
+                              for i in final.get("issues", []))
+                if not detail:
+                    detail.append(f"reviewer verdict {final.get('verdict', 'INVALID')}")
+                conformance_errors[hid] = ["compiler conformance review failed: " + "; ".join(detail)]
+    elif api:
+        for h in hyps:
+            review_records[h["id"]] = {"status": "NOT_RUN", "reason": "structural compiler contract failed",
+                                       "problems": contract_errors.get(h["id"], [])}
     units = []
     demoted = 0
     for h in hyps:
@@ -370,7 +435,7 @@ def derive_units(ctx) -> dict:
                 reason = ("verdict-sized after one revision (\"" + verdict_sized(u["text"]) + "\"): recorded as an "
                           "evaluative judgment; no single finding could establish it")
                 demoted += 1
-            errors = contract_errors.get(h["id"], [])
+            errors = contract_errors.get(h["id"], []) + conformance_errors.get(h["id"], [])
             if errors:
                 u["compilation_issues"] = errors
                 if typ == "REQUIRED_SUPPORT":
@@ -406,15 +471,18 @@ def derive_units(ctx) -> dict:
             "notes": data.get("notes") or "",
             "call_key": getattr(res, "key", ""), "initial_call_key": initial_keys[h["id"]],
             "revision_attempts": attempts[h["id"]],
-            "problems": contract_errors.get(h["id"], []),
+            "problems": contract_errors.get(h["id"], []) + conformance_errors.get(h["id"], []),
+            "conformance_review": review_records[h["id"]],
         }
     ctx.save("frame", "coverage-units.json", units, "coverage-units")
     ctx.save("matching", "01_hypothesis-units/units.json", units, "coverage-units")
     ctx.save("matching", "01_hypothesis-units/compilation.json", compilations, "requirement-compilation")
-    unresolved = {hid: errors for hid, errors in contract_errors.items() if errors}
+    unresolved = {hid: contract_errors.get(hid, []) + conformance_errors.get(hid, [])
+                  for hid in {**contract_errors, **conformance_errors}
+                  if contract_errors.get(hid) or conformance_errors.get(hid)}
     if unresolved:
         detail = "; ".join(f"{hid}: " + "; ".join(errors) for hid, errors in unresolved.items())
-        raise RuntimeError("requirement compilation requires review after one revision: " + detail)
+        raise RuntimeError("requirement compilation requires review after bounded correction: " + detail)
     by_h = {}
     for u in units:
         by_h.setdefault(u["hypothesis_id"], {}).setdefault(u["type"], 0)
@@ -424,5 +492,8 @@ def derive_units(ctx) -> dict:
     return {"units": len(units), "active": sum(1 for u in units if u["active"]),
             "unanchored": sum(1 for u in units if u["type"] != "EVALUATIVE_JUDGMENT" and not u["active"]),
             "revised_hypotheses": revised, "verdict_sized_demoted": demoted,
+            "conformance_review": {"passed": sum(1 for r in review_records.values() if r.get("status") == "PASS"),
+                                   "review_required": sum(1 for r in review_records.values() if r.get("status") == "REVIEW_REQUIRED"),
+                                   "not_run": sum(1 for r in review_records.values() if r.get("status") == "NOT_RUN")},
             "hypotheses_without_required_units": no_required,
             "by_hypothesis": by_h}
