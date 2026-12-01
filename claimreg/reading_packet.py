@@ -119,7 +119,8 @@ def build_packets(data: dict, studies: dict | None = None) -> list[dict]:
                 progress["pairs_not_selected"] = max(0, eligible - progress["pairs_selected_eligible"])
                 progress["pairs_excluded_quotation"] = sum(r.get("witness_id") in data.get("quote_quarantine", {})
                                                             for r in selected)
-                incomplete = progress["pairs_decided_eligible"] < progress["pairs_eligible"]
+                incomplete = ((progress["pairs_eligible"] == 0 and not progress["pairs_excluded_quotation"])
+                              or progress["pairs_decided_eligible"] < progress["pairs_eligible"])
                 judged = [r for r in rels if r["unit_id"] in slot_leaves and r.get("basis") not in ("MISSING", "ONE_PASS_ONLY")
                           and r.get("final") not in ("ABSTAIN", "MISSING")]
                 complete_n = sum(r["final"] in ("EQUIVALENT", "WITNESS_ENTAILS_UNIT") for r in judged)

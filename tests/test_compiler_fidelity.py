@@ -72,6 +72,10 @@ class CompilerFidelityTest(unittest.TestCase):
     def test_misclassified_explicit_disclaimer_requires_review(self):
         self.assert_review(DISCLAIMER, payload([leaf("R1", DISCLAIMER, DISCLAIMER)]), "disclaimer")
 
+    def test_required_finding_cannot_invert_its_quoted_disclaimer(self):
+        inverted = "Continuation of every Jubilee provision is required."
+        self.assert_review(DISCLAIMER, payload([leaf("R1", inverted, DISCLAIMER)]), "disclaimer")
+
     def test_structural_validation_cannot_be_disabled_with_verdict_lint(self):
         ctx = self.context(OR_TEXT, [{"units": [{"code": "R1", "type": "REQUIRED_SUPPORT",
                                                "text": "Route A operates.", "source_quote": OR_TEXT}]}],

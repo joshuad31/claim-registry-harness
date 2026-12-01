@@ -61,3 +61,10 @@ Use this Desktop checkout for subsequent commands. Existing long-running Python 
 - `git diff --check` passed. No commits, pushes, live model calls, budget increases or historical research-project edits were made.
 
 Final suite log: `../../ChatGPT output/Integration-2026-12-01/integration-selftest-final-2026-12-01.log` from this document directory. Scratch evidence: `.tmp/reader-legacy-validation/` in the Desktop checkout.
+
+## Post-integration review fixes
+
+- Required-support compilation now checks both the generated finding and its `source_quote` for explicit disclaimer language, preventing a quoted disclaimer from being inverted into a mandatory finding.
+- Reading slots with zero eligible witness pairs are `NOT_JUDGED`, not `UNCOVERED`; when all candidates are excluded by quotation checks, the more specific `QUOTATION_REVIEW_REQUIRED` status is retained.
+- Current quotation audits apply the configured `frd.quote_min_ratio`, and that threshold is part of the audit cache key so a configuration change cannot reuse an audit computed under the previous threshold.
+- Focused regression suite: **44 tests passed**. Full `python -B cr.py selftest`: **463 tests passed, 1 skipped** in 362.970 seconds. All 22 protected specification/personality hashes remain unchanged. No paid model calls were made.

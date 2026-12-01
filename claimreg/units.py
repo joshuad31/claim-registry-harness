@@ -182,8 +182,8 @@ def _contract_problems(res, parsed: list[dict]) -> list[str]:
             problems.append(f"unit {label}: direct restatement is optional unless explicit endorsement is required")
         if u.get("form") != "STATED_OUTRIGHT" and u.get("required_for_coverage") is False:
             problems.append(f"unit {label}: a necessary finding cannot be silently optional; classify nonrequirements explicitly")
-        if _DISCLAIMER.search(str(u.get("text") or "")):
-            problems.append(f"unit {label}: explicit hypothesis disclaimer cannot be REQUIRED_SUPPORT; classify it as a BOUNDARY or request review")
+        if _DISCLAIMER.search(str(u.get("text") or "")) or _DISCLAIMER.search(str(u.get("source_quote") or "")):
+            problems.append(f"unit {label}: explicit hypothesis disclaimer cannot license REQUIRED_SUPPORT; classify it as a BOUNDARY or request review")
     readings = data.get("sentence_readings")
     if not isinstance(readings, list) or not readings:
         problems.append("fresh compiler output must include sentence_readings with connective provenance")

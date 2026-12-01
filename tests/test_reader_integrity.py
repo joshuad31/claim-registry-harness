@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -63,6 +63,17 @@ class ReaderIntegrityTest(unittest.TestCase):
                           for w in d["witnesses"] for u in d["units"]]
         self.assertTrue(all(s["status"] == "UNCOVERED" for s in build_packets(d)[0]["slots"]))
 
+    def test_zero_eligible_pairs_are_not_judged_not_uncovered(self):
+        d = packet_fixture("NO_COMPLETE_COVERAGE", sets=False)
+        d["coverage"]["A1-H1"]["options"] = {}
+        d["witnesses"] = {}
+        d["vfrds"] = {}
+        d["relations"] = []
+        packets = build_packets(d)
+        self.assertTrue(all(s["status"] == "NOT_JUDGED" for s in packets[0]["slots"]))
+        self.assertTrue(all(s["matching_progress"]["pairs_eligible"] == 0 for s in packets[0]["slots"]))
+        self.assertNotIn("UNCOVERED", render_packets(packets, "No eligible evidence"))
+
     def test_prefilter_omissions_are_unknown_not_negative(self):
         d = packet_fixture("NO_COMPLETE_COVERAGE", sets=False)
         d["coverage"]["A1-H1"]["options"] = {"R1": [], "R2": []}
@@ -91,6 +102,14 @@ class ReaderIntegrityTest(unittest.TestCase):
         self.assertNotIn("INVALID OLD CLAIM", text)
         self.assertTrue(d["coverage"]["A1-H1"]["sets"])  # originals untouched
 
+    def test_all_witnesses_quarantined_keeps_quotation_review_status(self):
+        d = packet_fixture()
+        for v in d["vfrds"].values():
+            v.update(current_quote_verified=False, quote_check={"found": False, "why": "failed current check"})
+        packet = build_packets(d)[0]
+        self.assertEqual(packet["coverage_status"], "QUOTATION_REVIEW_REQUIRED")
+        self.assertTrue(all(s["status"] == "QUOTATION_REVIEW_REQUIRED" for s in packet["slots"]))
+
     def test_stale_inputs_are_inspection_not_current_coverage(self):
         d = packet_fixture()
         d["stale_prerequisites"] = ["coverage", "crux"]
@@ -106,6 +125,32 @@ class ReaderIntegrityTest(unittest.TestCase):
         self.assertEqual(audit["failed_ids"], ["V1"])
         self.assertFalse(audit["records"][0]["quote_check"]["found"])
         self.assertTrue(original["quote_check"]["found"])
+
+    def test_current_audit_uses_configured_quote_threshold(self):
+        ctx = context(quote="The result increased.")
+        ctx.cfg["frd"] = {"quote_min_ratio": 0.99}
+        with patch("claimreg.frd.find_quote", return_value={"found": True, "method": "fuzzy"}) as checker:
+            current_quote_audit(ctx)
+        self.assertEqual(checker.call_args.args[2], 0.99)
+
+    def test_quote_threshold_change_invalidates_audit_cache(self):
+        tmp = scratch_dir("quote-threshold-cache")
+        try:
+            source = tmp / "source.md"
+            source.write_text("The result increased.", encoding="utf-8")
+            ctx = context(quote="The result increased.")
+            ctx.corpus.source_dir = tmp
+            ctx.cfg["frd"] = {"quote_min_ratio": 0.92}
+            with patch("claimreg.frd.find_quote", return_value={"found": True, "method": "fuzzy"}) as checker:
+                current_quote_audit(ctx)
+                current_quote_audit(ctx)
+                self.assertEqual(checker.call_count, 1)  # unchanged threshold and source stats reuse the audit
+                ctx.cfg["frd"]["quote_min_ratio"] = 0.99
+                current_quote_audit(ctx)
+                self.assertEqual(checker.call_count, 2)
+                self.assertEqual(checker.call_args.args[2], 0.99)
+        finally:
+            cleanup(tmp)
 
     def test_matching_guard_stops_before_model_call(self):
         ctx = context()

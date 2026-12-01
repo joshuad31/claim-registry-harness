@@ -55,7 +55,9 @@ def current_quote_audit(ctx, persist: bool = False) -> dict:
                 stats.append((name, stat.st_size, stat.st_mtime_ns))
             except OSError:
                 stats.append((name, None, None))
-    key = digest({"records": records, "source_stats": stats})
+    cfg = getattr(ctx, "cfg", {}) or {}
+    min_ratio = float((cfg.get("frd") or {}).get("quote_min_ratio", 0.92))
+    key = digest({"records": records, "source_stats": stats, "quote_min_ratio": min_ratio})
     owner = getattr(ctx, "_base", ctx)
     cache = getattr(owner, "_current_quote_audits", {})
     cache_slot = getattr(ctx, "axis_id", None)
@@ -78,7 +80,7 @@ def current_quote_audit(ctx, persist: bool = False) -> dict:
                     else:
                         source_texts[name] = corpus.text(name)
                 source = source_texts[name]
-                qc = find_quote(source, quote) if quote.strip() else {"found": False, "why": "empty source quotation"}
+                qc = find_quote(source, quote, min_ratio) if quote.strip() else {"found": False, "why": "empty source quotation"}
             except (OSError, ValueError, KeyError) as exc:
                 qc = {"found": False, "why": "named source unavailable: " + type(exc).__name__}
             rec = {**original, "historical_quote_check": original.get("quote_check"),
