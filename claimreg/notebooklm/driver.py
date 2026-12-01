@@ -28,10 +28,13 @@ On its first run for a quest the driver writes <answers_dir>/quest-clock.json (d
 scorecard's default go-ahead time. Add "go_ahead": "<ISO time>" to it to set the go-ahead exactly.
 
 Needs Python 3.10+ and Playwright: `pip install playwright` (and `playwright install chromium` only
-if you are not using installed Chrome). The browser logic itself is lane-runner.js, unchanged.
+if you are not using installed Chrome). The browser logic is in lane-runner.js.
 """
 import json, os, shutil, subprocess, sys, time
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import attempt_journal
 
 HERE = Path(__file__).resolve().parent
 RUNNER_JS = HERE / "lane-runner.js"
@@ -40,13 +43,27 @@ NO_THROTTLE = ["--disable-background-timer-throttling", "--disable-backgrounding
                "--start-maximized"]
 
 
+def launch_options(cfg, headless=False):
+    # Playwright otherwise adds --no-sandbox by default, including on Windows.
+    kw = dict(headless=headless, args=NO_THROTTLE, ignore_default_args=["--enable-automation"],
+              bypass_csp=True, viewport=None, chromium_sandbox=(os.name == "nt"))
+    if cfg.get("channel", "chrome"):
+        kw["channel"] = cfg.get("channel", "chrome")
+    return kw
+
+
+def driver_log(message):
+    """A redirected driver log must survive a stopped process."""
+    print(message, flush=True)
+
+
 def sanitise_pushed(pushed, saved):
     """Keep only pushed-question entries that have an answer file on disk.
 
     A question that was pushed but then lost (page wedge, driver restart, dead lane) would otherwise be
     counted as outstanding forever: `pushed - saved` pins the backlog at its limit and the lanes idle.
-    Unanswered questions still in flight are held by the lane runner's IndexedDB and are recovered from
-    the chat on restart, so dropping their pushed entries loses nothing."""
+    In-flight questions remain in the lane runner's IndexedDB. Recovery re-reads a visible turn, or
+    records an incomplete attempt after a bounded wait so the relay can arrange a fresh attempt."""
     keep = set()
     saved = set(saved or ())
     for name in pushed or ():
@@ -140,7 +157,7 @@ def login(cfg):
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             ctx = p.chromium.launch_persistent_context(str(cfg["_profile"]), headless=False, args=NO_THROTTLE,
-                                                       ignore_default_args=["--enable-automation"])
+                                                       ignore_default_args=["--enable-automation"], chromium_sandbox=(os.name == "nt"))
             ctx.pages[0].goto(first)
             input("Press Enter here after signing in... ")
             ctx.close()
@@ -148,33 +165,73 @@ def login(cfg):
 
 
 class Driver:
-    def __init__(self, cfg, headless=False, log=print):
-        self.cfg, self.headless, self.log = cfg, headless, log
+    def __init__(self, cfg, headless=False, log=driver_log):
+        self.cfg, self.headless, self._log_sink = cfg, headless, log
+        self.log = self.log_event
         self.pages = {}
+        self.recovery_reloads = {}
+        self.blocked = {}
         self.pushed = set()
         self.state_file = cfg["_answers"] / "driver-state.json"
+        self.journal_report = {}
+        self.handoff_ready = False
+        protected = set()
+        for key, row in attempt_journal.load_journal(cfg["_answers"])["attempts"].items():
+            if row.get("phase") in attempt_journal.ACTIVE_PHASES:
+                path = attempt_journal.queue_file_for(cfg["_answers"], key)
+                if path:
+                    protected.add(path.name)
+        self.pushed = protected
         if self.state_file.exists():
             try:
                 recorded = set(json.loads(self.state_file.read_text()).get("pushed", []))
             except Exception:  # noqa: BLE001 - a corrupt state file must not stop a quest
                 recorded = set()
             saved = {f.name.split("-")[0] for f in cfg["_answers"].glob("Q*-A*.json")}
-            self.pushed = sanitise_pushed(recorded, saved)
+            self.pushed = sanitise_pushed(recorded, saved) | protected
             dropped = len(recorded - self.pushed)
-            if dropped:
+            if dropped or protected:
                 self.state_file.write_text(json.dumps({"pushed": sorted(self.pushed)}))
-                log("driver: dropped %d lost question(s) from the backlog" % dropped)
+            if dropped:
+                self.log("driver: dropped %d lost question(s) from the backlog" % dropped)
+        elif protected:
+            self.state_file.write_text(json.dumps({"pushed": sorted(protected)}))
+
+    def log_event(self, message):
+        try:
+            with (self.cfg["_answers"] / "driver-events.log").open("a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + " " + str(message) + "\n")
+        except OSError:
+            pass
+        try:
+            self._log_sink(message)
+        except (OSError, ValueError):
+            pass
 
     # ---- browser ----
     def start(self, p):
-        kw = dict(headless=self.headless, args=NO_THROTTLE, ignore_default_args=["--enable-automation"],
-                  bypass_csp=True, viewport=None)
-        if self.cfg.get("channel", "chrome"):
-            kw["channel"] = self.cfg.get("channel", "chrome")
+        kw = launch_options(self.cfg, self.headless)
         self.ctx = p.chromium.launch_persistent_context(str(self.cfg["_profile"]), **kw)
         for name, url in self.cfg["notebooks"].items():
             self.open_lane(name, url)
+        origins = {(urlsplit(pg.url).scheme, urlsplit(pg.url).netloc) for pg in self.pages.values()}
+        if len(origins) != 1:
+            raise RuntimeError("Notebook tabs resolved to different sites; they cannot share the question queue. Check notebook links and sign-in.")
         restore_minimized_windows(self.log)
+        self.prepare_handoff()
+
+    def prepare_handoff(self):
+        if self.handoff_ready:
+            return
+        # The browser's pending captures are authoritative evidence. Harvest them before writing
+        # terminal handoff records; keep claiming paused until disk answers are acknowledged below.
+        self.harvest()
+        recoverable = self.any_page().evaluate("async () => window.CRL_tx((jobs, claims) => jobs.map(j => j.qid + '-' + (j.attempt || 'A01')))")
+        self.journal_report = attempt_journal.reconcile(
+            self.cfg["_answers"], "playwright", self.log, recoverable=set(recoverable))
+        self.any_page().evaluate("(names) => { for (const name of names) localStorage.setItem('crl_wrote:' + name, 'saved on disk'); }",
+                                 [p.name for p in self.cfg["_answers"].glob("Q*-A*.json")])
+        self.handoff_ready = True
 
     def open_lane(self, name, url):
         page = self.ctx.pages[0] if (not self.pages and self.ctx.pages and self.ctx.pages[0].url in ("about:blank", "")) else self.ctx.new_page()
@@ -188,26 +245,38 @@ class Driver:
         # The lane runner keeps its job queue and claims in IndexedDB 'crl' plus crl_* localStorage on
         # the notebook origin. That state is shared across quests on the same signed-in profile, and a
         # new quest restarts numbering at Q0001, so a stale claim for Q0001-A01 silently idles every
-        # lane. Clear it whenever the run_id differs; keep it on a restart of the same quest so
+        # lane. Reset it transactionally when run_id differs (database deletion can be blocked by
+        # another tab); keep it on a restart of the same quest so
         # CRL_recover() can re-read in-flight answers from the chat.
         page.evaluate(
-            """async ([lanes, run]) => {
+            """async ([lanes, run, options, saved]) => {
               let prev = null;
               try { prev = JSON.parse(localStorage.getItem('crl_run')); } catch (e) { prev = null; }
               if (prev !== run) {
-                for (const k of Object.keys(localStorage)) if (k.startsWith('crl')) localStorage.removeItem(k);
-                await new Promise(resolve => {
-                  try {
-                    const req = indexedDB.deleteDatabase('crl');
-                    req.onsuccess = req.onerror = req.onblocked = () => resolve();
-                  } catch (e) { resolve(); }
-                  setTimeout(resolve, 3000);
+                for (const k of Object.keys(localStorage)) {
+                  if (k.startsWith('crl_pend:')) localStorage.setItem('crl_archive:' + prev + ':' + k.slice(9), localStorage.getItem(k));
+                  if (k.startsWith('crl') && !k.startsWith('crl_archive:')) localStorage.removeItem(k);
+                }
+                await new Promise((resolve, reject) => {
+                  const req = indexedDB.open('crl', 1);
+                  req.onupgradeneeded = () => req.result.createObjectStore('kv');
+                  req.onerror = () => reject(new Error('could not open lane state'));
+                  req.onsuccess = () => {
+                    const db = req.result, tx = db.transaction('kv', 'readwrite'), s = tx.objectStore('kv');
+                    s.put([], 'jobs'); s.put({}, 'claims');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = tx.onabort = () => { db.close(); reject(new Error('could not reset lane state')); };
+                  };
                 });
               }
               localStorage.setItem('crl_lanes', JSON.stringify(lanes));
               localStorage.setItem('crl_run', JSON.stringify(run));
+              localStorage.setItem('crl_stop', 'true');
+              for (const name of saved) localStorage.setItem('crl_wrote:' + name, 'saved on disk');
+              window.CRL_OPTIONS = options;
             }""",
-            [self.cfg["_lanes"], self.cfg.get("run_id", "UNSET")])
+            [self.cfg["_lanes"], self.cfg.get("run_id", "UNSET"), self.cfg.get("lane_options", {}),
+             [f.name for f in self.cfg["_answers"].glob("Q*-A*.json")]])
         page.evaluate(RUNNER_JS.read_text(encoding="utf-8"))
         rec = page.evaluate("() => window.CRL_recover ? window.CRL_recover() : ''")
         self.log("lane %s ready%s" % (name, (" - " + rec) if rec and "nothing" not in rec else ""))
@@ -231,6 +300,25 @@ class Driver:
                         page.reload(wait_until="domcontentloaded"); self.inject(name)
                 except Exception as e:
                     self.log("lane %s: reload failed (%s); will retry" % (name, e))
+            elif page.evaluate("() => window.CRL.state === 'RECOVERY_REQUIRED'"):
+                if self.recovery_reloads.get(name, 0) >= 1:
+                    reason = "Unfinished previous chat remains after a recovery reload. Saved answers are safe; this notebook needs a fresh chat or notebook copy."
+                    self.blocked[name] = reason
+                    page.evaluate("(reason) => { window.CRL.state = 'BLOCKED'; window.CRL.blockedReason = reason; window.CRL.pub({err: reason}); }", reason)
+                    self.log("lane %s blocked: %s" % (name, reason))
+                else:
+                    self.recovery_reloads[name] = self.recovery_reloads.get(name, 0) + 1
+                    self.log("lane %s: unfinished chat; one recovery reload (chat history retained)" % name)
+                    page.reload(wait_until="domcontentloaded")
+                    self.inject(name)
+
+    def pulse(self):
+        """Drive every lane from Python too, even when background-tab timers stop firing."""
+        for name, page in self.pages.items():
+            try:
+                page.evaluate("async () => { if (window.CRL) await window.CRL.tick(); }")
+            except Exception as e:
+                self.log("lane %s: heartbeat failed (%s)" % (name, e))
 
     # ---- files ----
     def saved_qids(self):
@@ -246,27 +334,42 @@ class Driver:
     def harvest(self):
         pend = self.any_page().evaluate("() => { const o = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('crl_pend:')) o[k.slice(9)] = localStorage.getItem(k); } return o; }")
         for name, body in pend.items():
-            target = self.cfg["_answers"] / name
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(body, encoding="utf-8"); os.replace(tmp, target)
-            self.any_page().evaluate("(n) => { localStorage.removeItem('crl_pend:' + n); localStorage.setItem('crl_wrote:' + n, new Date().toISOString()); }", name)
+            target, late = attempt_journal.preserve_capture(self.cfg["_answers"], name, body)
             rec = json.loads(body)
+            key = f"{rec.get('qid')}-{rec.get('attempt') or 'A01'}"
+            fields = {}
+            if late:
+                row = attempt_journal.get_attempt(self.cfg["_answers"], key)
+                fields["late_captures"] = sorted(set(row.get("late_captures", [])) | {str(target.relative_to(self.cfg["_answers"]))})
+                self.log(f"late capture preserved for review: {target}")
+                rec = json.loads((self.cfg["_answers"] / name).read_text(encoding="utf-8-sig"))
+            # Do not acknowledge until both capture storage and journal updates have succeeded.
+            attempt_journal.upsert(self.cfg["_answers"], key, phase="DONE", transport="playwright",
+                                   qid=rec.get("qid"), attempt=rec.get("attempt") or "A01",
+                                   query=rec.get("query", ""), outcome=rec.get("outcome"), **fields)
+            self.any_page().evaluate("(n) => { localStorage.removeItem('crl_pend:' + n); localStorage.setItem('crl_wrote:' + n, new Date().toISOString()); }", name)
+            if rec.get("outcome") == "COMPLETE":
+                self.recovery_reloads.pop(rec.get("lane"), None)
             self.log("saved %s (%s, %ss, %d chars%s)" % (name, rec.get("lane"), rec.get("generation_seconds"), rec.get("answer_chars", 0),
                                                       ", TOOL OUTPUT" if rec.get("contains_tool_output") else ""))
         return len(pend)
 
     def feed(self):
+        self.prepare_handoff()
         stop = (self.cfg["_queue"] / "STOP").exists()
         self.any_page().evaluate("(s) => s ? localStorage.setItem('crl_stop', 'true') : localStorage.removeItem('crl_stop')", stop)
         if stop:
             return "STOP"
-        unclaimed = self.any_page().evaluate("async () => window.CRL_tx((jobs, claims) => jobs.filter(j => !claims[j.qid + '-' + (j.attempt || 'A01')]).length)")
+        unclaimed = self.any_page().evaluate("() => window.CRL_unclaimed()")
         room = 2 * len(self.pages) - unclaimed
         assessed = self.assessed_qids()
         if assessed is not None:
             # Answers waiting for the Manager, plus questions already sent that will become answers.
             saved = self.saved_qids()
-            outstanding = {n.split("-")[0].replace(".json", "") for n in self.pushed} - saved
+            # A saved/assessed A01 does not account for an outstanding A02 of the same QID.
+            pushed_attempts = {stem if "-A" in stem else stem + "-A01"
+                               for stem in (Path(n).stem for n in self.pushed)}
+            outstanding = pushed_attempts - attempt_journal.saved_attempts(self.cfg["_answers"])
             backlog = len(saved - assessed) + len(outstanding)
             limit = int(self.cfg.get("max_backlog", 12))
             if backlog >= limit:
@@ -275,6 +378,8 @@ class Driver:
         if room <= 0:
             return "queue full"
         new = []
+        saved_attempts = attempt_journal.saved_attempts(self.cfg["_answers"])
+        journal = attempt_journal.load_journal(self.cfg["_answers"])["attempts"]
         for f in sorted(self.cfg["_queue"].glob("Q*.json")):
             if f.name in self.pushed:
                 continue
@@ -283,27 +388,39 @@ class Driver:
             except Exception:
                 continue
             if j.get("qid") and j.get("text"):
+                key = attempt_journal.attempt_key(j)
+                if key in saved_attempts or journal.get(key, {}).get("phase") in attempt_journal.ACTIVE_PHASES:
+                    continue
                 new.append(j); self.pushed.add(f.name)
             if len(new) >= room:
                 break
         if new:
-            self.any_page().evaluate("(jobs) => window.CRL_push(jobs)", new)
+            for job in new:
+                key = f"{job['qid']}-{job.get('attempt') or 'A01'}"
+                attempt_journal.upsert(self.cfg["_answers"], key, phase="PUSHED", transport="playwright",
+                                       qid=job["qid"], attempt=job.get("attempt") or "A01", query=job.get("text", ""))
             self.state_file.write_text(json.dumps({"pushed": sorted(self.pushed)}))
+            self.any_page().evaluate("(jobs) => window.CRL_push(jobs)", new)
             return "pushed %d" % len(new)
         return "idle"
 
     def status(self, note):
         lanes = self.any_page().evaluate("(names) => names.map(n => [n, JSON.parse(localStorage.getItem('crl_lane:' + n) || '{}')])", list(self.cfg["notebooks"]))
         st = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "feed": note, "saved_qids": len(self.saved_qids()),
-              "lanes": {n: {"state": s.get("state"), "qid": s.get("qid"), "err": s.get("err")} for n, s in lanes}}
+              "lanes": {n: {k: s.get(k) for k in ("state", "qid", "err", "note", "ts", "submitted_at", "waiting_seconds", "generation_seconds", "chars", "outcome")} for n, s in lanes}}
+        for name, reason in self.blocked.items():
+            st["lanes"][name].update(state="BLOCKED", err=reason)
         (self.cfg["_answers"] / "driver-status.json").write_text(json.dumps(st, indent=1))
         return st
 
-    def loop(self, max_seconds=None, poll=3.0):
+    def loop(self, max_seconds=None, poll=3.0, ownership=None):
         t0, last_print = time.time(), 0
         while max_seconds is None or time.time() - t0 < max_seconds:
+            if ownership is not None:
+                ownership.heartbeat()
             restore_minimized_windows(self.log)
             self.heal()
+            self.pulse()
             self.harvest()
             note = self.feed()
             st = self.status(note)
@@ -311,8 +428,10 @@ class Driver:
                 busy = sum(1 for v in st["lanes"].values() if v["state"] not in ("FREE", None))
                 self.log("%s | saved %d | lanes busy %d/%d | %s" % (st["at"][11:19], st["saved_qids"], busy, len(st["lanes"]), note))
                 last_print = time.time()
-            if note == "STOP" and all(v["state"] in ("FREE", None) for v in st["lanes"].values()):
+            if note == "STOP" and all(not v.get("qid") for v in st["lanes"].values()):
                 self.harvest(); self.log("STOP file present and all lanes idle: driver exiting."); return
+            if st["lanes"] and all(v["state"] == "BLOCKED" for v in st["lanes"].values()):
+                raise RuntimeError("All NotebookLM lanes are blocked by unfinished chats. Answers are saved; queued questions remain pending. See driver-status.json for each lane's reason.")
             time.sleep(poll)
 
 
@@ -326,17 +445,26 @@ def stamp_clock(cfg):
 
 
 def run(cfg, headless=False, max_seconds=None):
-    from playwright.sync_api import sync_playwright
-    stamp_clock(cfg)
-    with sync_playwright() as p:
-        d = Driver(cfg, headless=headless)
-        d.start(p)
-        try:
-            d.loop(max_seconds=max_seconds, poll=float(cfg.get("poll_seconds", 3)))
-        except KeyboardInterrupt:
-            d.harvest(); print("stopped by Ctrl+C; answers saved so far are on disk.")
-        finally:
-            d.ctx.close()
+    transport = str(cfg.get("transport") or "playwright")
+    if transport == "chrome_app":
+        from .chrome_app import run as run_chrome_app
+        return run_chrome_app(cfg, max_seconds=max_seconds)
+    if transport != "playwright":
+        raise ValueError(f"unknown NotebookLM transport: {transport}")
+    from .ownership import TransportOwnership
+    with TransportOwnership(cfg, "playwright", log=driver_log) as ownership:
+        from playwright.sync_api import sync_playwright
+        stamp_clock(cfg)
+        with sync_playwright() as p:
+            d = Driver(cfg, headless=headless)
+            try:
+                d.start(p)
+                d.loop(max_seconds=max_seconds, poll=float(cfg.get("poll_seconds", 3)), ownership=ownership)
+            except KeyboardInterrupt:
+                d.harvest(); print("stopped by Ctrl+C; answers saved so far are on disk.")
+            finally:
+                if hasattr(d, "ctx"):
+                    d.ctx.close()
 
 
 if __name__ == "__main__":

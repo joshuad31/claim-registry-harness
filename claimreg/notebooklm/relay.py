@@ -396,7 +396,12 @@ class Relay:
         st = read_json(self.answers / "driver-status.json", default={}) or {}
         lanes = st.get("lanes", {}) if isinstance(st, dict) else {}
         return {"feed": st.get("feed", ""), "at": st.get("at", ""), "count": len(lanes) or len(self.cfg.get("notebooks", {})) or 1,
-                "busy": sum(1 for v in lanes.values() if v.get("state") not in ("FREE", None))}
+                # A waiting/blocked old chat owns no current question. Counting it as in-flight
+                # prevents the backlog-HOLD path from grading the short round that releases work.
+                "busy": sum(1 for v in lanes.values() if v.get("qid") or v.get("state") in
+                            ("RESERVED", "SUBMITTING", "RECOVERING", "GENERATING", "CAPTURING")),
+                "blocked": sum(v.get("state") == "BLOCKED" for v in lanes.values()),
+                "waiting": sum(v.get("state") == "WAITING_CHAT" for v in lanes.values())}
 
     # ---------------------------------------------------------------- clock
     def stamp_go_ahead(self) -> None:

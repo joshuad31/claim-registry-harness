@@ -825,6 +825,15 @@ def _stop_process(proc, wait: float = 10.0) -> None:
             pass
 
 
+def merge_transport_config(quest_cfg: dict, notebook_cfg: dict, transport: str) -> dict:
+    """Merge explicit transport settings without erasing quest-local backup configuration."""
+    quest_cfg["transport"] = transport
+    if transport == "chrome_app":
+        quest_cfg["chrome_app"] = {**(quest_cfg.get("chrome_app") or {}),
+                                   **(notebook_cfg.get("chrome_app") or {})}
+    return quest_cfg
+
+
 def cmd_quest(a) -> int:
     from .notebooklm import driver as drv
     from .notebooklm.relay import Relay, local_now
@@ -852,16 +861,24 @@ def cmd_quest(a) -> int:
             return 2
         notebooks = {("primary" if i == 0 else f"clone-{i}"): u for i, u in enumerate(nbs)}
         profile = a.profile or (cfg.get("notebooklm") or {}).get("profile_dir") or str(HARNESS_ROOT / ".notebooklm-profile")
+        ncfg = cfg.get("notebooklm") or {}
+        transport = getattr(a, "transport", None) or ncfg.get("transport") or "playwright"
         ensure_dir(q)
         write_json(qj, {"run_id": f"{cfg['project'].get('run_prefix', proj.name)}-{q.name}", "project": "../..",
                         "notebooks": notebooks, "answers_dir": "answers", "profile_dir": str(Path(profile).resolve()),
-                        "channel": "chrome", "max_backlog": 12, "assessed_file": "answers/assessed-qids.json",
+                        "channel": "chrome", "transport": transport,
+                        **({"chrome_app": ncfg.get("chrome_app") or {}} if transport == "chrome_app" else {}),
+                        "max_backlog": 12, "assessed_file": "answers/assessed-qids.json",
                         "poll_seconds": 3, "round_size": 6, "max_hours": float(a.hours),
                         "max_questions": int(a.max_questions)})
         print(f"quest folder: {q}")
     else:
         print(f"resuming quest: {q}")
     qcfg = read_json(qj)
+    if getattr(a, "transport", None):
+        ncfg = cfg.get("notebooklm") or {}
+        merge_transport_config(qcfg, ncfg, a.transport)
+        write_json(qj, qcfg)
     ensure_dir(q / "answers" / "queue")
     clock = q / "answers" / "quest-clock.json"
     stale = q / "answers" / "queue" / "STOP"
@@ -869,19 +886,30 @@ def cmd_quest(a) -> int:
         stale.unlink()
     proc = None
     if not a.no_driver:
-        try:
-            import playwright  # noqa: F401
-        except ImportError:
-            print("quest: Playwright is not installed. Run:  pip install playwright", file=sys.stderr)
-            return 2
-        profile = Path(qcfg["profile_dir"])
-        if not profile.exists() or not any(profile.iterdir()):
-            print("First use: a Chrome window will open. Sign in to the Google account that owns the notebooks, "
-                  "check that a notebook opens, then CLOSE the window. The quest starts after that.")
-            drv.login(drv.load(qj))
-            write_json(clock, {**(read_json(clock, default={}) or {}), "go_ahead": local_now(),
-                               "note": "go-ahead = after the one-time Google sign-in"})
-        print(MINIMIZED_WINDOW_WARNING)
+        transport = qcfg.get("transport") or "playwright"
+        if transport == "chrome_app":
+            from .notebooklm.chrome_app import ChromeAppError, validate_config
+            try:
+                validate_config(drv.load(qj))
+            except ChromeAppError as e:
+                print(f"quest: chrome_app transport is not ready: {e}", file=sys.stderr)
+                return 2
+            print("chrome_app backup transport selected: single lane, existing Profile 11 app, Windows UI Automation. "
+                  "Keep the targeted Chrome app window available; the adapter may bring it to the foreground.")
+        else:
+            try:
+                import playwright  # noqa: F401
+            except ImportError:
+                print("quest: Playwright is not installed. Run:  pip install playwright", file=sys.stderr)
+                return 2
+            profile = Path(qcfg["profile_dir"])
+            if not profile.exists() or not any(profile.iterdir()):
+                print("First use: a Chrome window will open. Sign in to the Google account that owns the notebooks, "
+                      "check that a notebook opens, then CLOSE the window. The quest starts after that.")
+                drv.login(drv.load(qj))
+                write_json(clock, {**(read_json(clock, default={}) or {}), "go_ahead": local_now(),
+                                   "note": "go-ahead = after the one-time Google sign-in"})
+            print(MINIMIZED_WINDOW_WARNING)
         driver_log = q / "driver.log"
         start_lines = len(_driver_log_lines(driver_log))
         log = open(driver_log, "a", encoding="utf-8")

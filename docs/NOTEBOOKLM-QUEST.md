@@ -79,6 +79,14 @@ A mock-notebook test checks all of this end to end: `python tests/test_notebookl
 
 Set `localStorage.crl_lanes` (notebook id → lane name) first. In this mode, saving files needs a one-time folder permission, which Chrome forgets when it restarts. That is why the driver is recommended.
 
+## 3a. Opt-in Chrome-app backup (Windows)
+
+A single-lane backup transport can operate through an installed Gemini Notebook Chrome app using Windows UI Automation. It is disabled unless `transport: "chrome_app"` is explicitly selected. The Playwright driver remains the default.
+
+The backup uses the same queue, answer records, pacing, STOP behavior and relay. It adds lifetime OS-lock transport ownership, an authoritative attempt journal shared with Playwright, exact Chrome profile verification through `chrome://version`, native window-handle binding, clipboard provenance checks, response-boundary-limited Copy lookup, and bounded UI-error recovery. It remains experimental and supervised-only.
+
+To resume an existing quest with the backup, use `python cr.py quest <project> --id <id> --transport chrome_app`. Project and quest-local `chrome_app` settings are merged, so an empty project block does not erase quest-local window settings. To return to Playwright, stop the backup and resume the same quest with `--transport playwright`; removing the project setting alone does not rewrite the quest’s saved transport. See [NOTEBOOKLM-CHROME-APP-BACKUP-2026-12-01.md](NOTEBOOKLM-CHROME-APP-BACKUP-2026-12-01.md) for configuration, handoff, diagnostics, live validation and limits.
+
 ## 4. The loop
 
 ```
@@ -131,20 +139,26 @@ The driver removes the setup time. `max_backlog` (default 12) keeps the lanes fr
 | Two tabs claimed the same question (localStorage is not consistent across tabs) | Claims go through IndexedDB transactions |
 | Answers began with the collapsible "Thoughts" list | Stripped as page chrome |
 | A PC restart closed the tabs | Lanes are reopened and in-flight answers re-read (`CRL_recover`) |
-| Background tabs were slowed to one check a minute | The driver disables throttling; the browser runner broadcasts a tick from the visible tab |
+| Background tabs were slowed to one check a minute | The driver disables throttling, broadcasts browser ticks, and directly ticks each lane from Python |
 | 10 of 115 answers contained NotebookLM's own "Tool response" blocks shown as file text. In some, the claimed title, species or length does not match the real file | Flagged `contains_tool_output`. Quotes from those blocks stay unverified until source-only validation; re-ask once as A02 |
 | Two answers were nothing but unexecuted tool calls | Recorded `FAILED`, not usable; re-ask in another lane |
 | One long chat kept repeating a wrong description of a source | Re-ask in a different notebook copy; the answer from the other chat was consistent with the rest |
 | One Manager could not keep up with six lanes | Backlog pacing (`max_backlog`) |
 | The driver's Chrome window was minimized during the quest (11-10) | The driver launches maximized and restores a minimized notebook window on every poll; never minimize it by hand |
-| A new quest on the reused sign-in profile idled every lane (11-10; the 11-09 profile still held claims for Q0001…) | The driver clears the lane runner's `crl` IndexedDB and `crl_*` localStorage when the quest `run_id` changes; state is kept when the same quest restarts, so in-flight answers still recover |
+| A new quest on the reused sign-in profile idled every lane (11-10; the 11-09 profile still held claims for Q0001…) | A new `run_id` resets jobs and claims in an IndexedDB transaction; old unsaved browser answers are archived, and same-run restarts preserve recovery state |
 | Questions lost to a page wedge or driver restart stayed counted as `pushed` and pinned the backlog (11-10) | The driver recomputes `pushed` from the answer files on disk at startup |
-| A lane held its claim forever when its chat pair could not be found; `MAX_GEN_MS` never fired (11-10) | The lane releases the claim after two failed tries and records a `FAILED` answer, which frees the backlog for an A02 re-ask elsewhere |
+| A restarted lane held its claim forever when its submitted chat turn disappeared | Recovery waits up to 60 seconds for the turn, then records `INCOMPLETE` without resending that attempt; the relay can queue its bounded A02 repair |
 | The relay would not grade a short round while the driver reported `HOLD` with no lane busy (11-10 deadlock) | A driver `HOLD` with no busy lane and answers waiting now triggers a short grading round immediately |
 | A one-character typo in a notebook link silently killed one lane for a whole quest (11-10) | `cr doctor --notebooks` resolves each link with the driver profile; `cr quest` preflights the lanes and refuses to start the relay if they do not all come up |
 | A headless driver froze after ~20 minutes (11-10) | Headless is not a supported workaround; run the visible driver and restart only the driver if a lane wedges |
 
 **If the driver stalls during a quest:** never restart the relay (`cr quest`) — it holds the recorded state and will grade the tail. Restore/unminimize the Chrome window first (the driver now does this itself). If a tab is genuinely wedged, kill only the driver's Python process and run `python -m claimreg.notebooklm.driver run "<quest>\quest.json"` from the repo; a restart re-injects the lanes and re-reads in-flight answers from each chat (`CRL_recover`). Do not raise `max_backlog` to work around lost questions — the driver now drops them at startup, and raising it makes the steering check fail by construction.
+
+The December 1 recovery repair distinguishes `WAITING_CHAT` (an unfinished older chat, with no current question), `RECOVERING` (a submitted question being recovered), and `BLOCKED` (a chat that remains unfinished after one recovery reload). `driver-status.json` includes each lane's explanation, wait time, generation time and current answer size. The relay counts active question states when deciding whether to grade a short round; waiting or blocked old chats do not count as questions in flight.
+
+An owned generation still gets up to **720 seconds**, not the 180 seconds used by an earlier diagnostic script. Completion requires the matching submitted turn, a completion/copy control, and unchanged answer text for at least three elapsed seconds. A missing or unsettled answer is `INCOMPLETE`. Recovery never overwrites a saved attempt. An unowned unfinished chat gets a bounded wait and one reload; if every lane becomes blocked, the driver stops with a clear error while preserving the queue. Chat history and source selection are not automatically cleared.
+
+Progress also goes to `driver-events.log`, and console logging flushes immediately so stopping the process does not erase its log. Advanced timeout overrides belong under `lane_options` in the driver's configuration: `max_generation_seconds` (720), `recovery_wait_seconds` (60), `busy_chat_timeout_seconds` (720), `submit_wait_seconds` (60), and `answer_stable_seconds` (3). Short test-fixture values are not production recommendations. See `NOTEBOOKLM-RECOVERY-2026-12-01.md` for the repair and validation record.
 
 ## 6. Measuring throughput: the scorecard
 

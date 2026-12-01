@@ -97,3 +97,41 @@ Validation after the final edits:
 - `git diff --check` passed. No paid model calls, commits, pushes, budget changes or historical research-project edits were made.
 
 Final selftest logs: `.tmp/compiler-effective-selftest-final-20261201.out.log` and `.tmp/compiler-effective-selftest-final-20261201.err.log` in this checkout.
+
+## Opt-in Chrome-app backup transport
+
+A Windows-only backup transport now operates through the installed Gemini Notebook app in Chrome Profile 11 using native UI Automation. Playwright remains the default. The backup is single-lane, uses the existing queue/answer/relay contracts, verifies full-query readback and exact user-turn identity, requires the response Copy control plus stable text, and captures through that response's Copy control. Shared OS-locked transport ownership prevents concurrent primary/backup submission; startup handoff preserves existing answers and records uncertain primary attempts as `INCOMPLETE` rather than resubmitting them.
+
+See `NOTEBOOKLM-CHROME-APP-BACKUP-2026-12-01.md` for configuration, recovery, diagnostics and limitations. A live Profile 11 test completed one valid 900-word query in 90.7 seconds and saved a 10,313-character `COMPLETE` record with the correct user turn and requested source. This is a transport smoke test, not sustained-throughput or scientific-quality evidence.
+
+Final validation:
+
+- Focused adapter/ownership/driver/onramp/frame suite: **54 tests passed**.
+- Live Profile 11 UI Automation inspection: **2 tests passed**.
+- Existing Chrome end-to-end driver test: **passed**.
+- Existing Chrome recovery regressions: **9 tests passed**.
+- Full `python -B cr.py selftest`: **511 tests passed, 12 skipped** in 409.035 seconds. The 12 skips are the opt-in live UI Automation checks and existing browser cases; all were run separately and passed.
+- All **22 protected specification/personality hashes** remain unchanged.
+- `git diff --check` passed. No paid model API calls, commits, pushes, budget changes or historical research-project edits were made.
+
+Final selftest logs: `.tmp/chrome-app-selftest-final3.out.log` and `.err.log`. Live backup artifacts: `.tmp/chrome-app-live-20261201/`.
+
+## Chrome-app independent-review repairs
+
+The subsequent independent review reproduced eight backup defects. Repairs now provide lifetime OS-lock ownership with token verification, a shared attempt journal with cross-transport reconciliation, clipboard sentinel/content provenance and safe restore, native window-handle binding with exact `chrome://version` profile verification, recovery through the original generation/stability state machine, response-boundary-limited Copy lookup, bounded UI errors, and quest-local configuration merging on resume.
+
+Post-review focused validation: **54 tests passed, 2 skipped**; the skips are the opt-in live UI Automation checks, and the PowerShell helper self-test passed. Final `python -B cr.py selftest`: **526 tests run, 12 skipped, no failures** in 385.885 seconds. All **22 protected hashes** match. Logs: `.tmp/chrome-app-review-repairs-selftest-final3.out.log`, `.err.log`, and `.tmp/chrome-app-review-repairs-hashes.log`.
+
+The backup remains experimental/supervised-only. The earlier live smoke predates these repairs; final live Chrome revalidation was not rerun after the researcher requested no further primary-profile Chrome automation. The repaired paths have offline regressions and a PowerShell helper self-test. A manual PowerShell profile-launch quoting mistake opened primary-profile test tabs during diagnosis; all 12 test tabs and their test window were closed, with no other Chrome window or tab closed.
+
+## Follow-up Chrome-app repairs
+
+The follow-up review's remaining six defects were repaired in the canonical working tree. Saved attempts are excluded by the primary feed even without compatibility state, and journal intent precedes browser queue acceptance. Primary startup harvests pending captures before terminal reconciliation. Both adapters archive conflicting late captures before acknowledgement, preserving the original immutable result and leaving selection explicit. Browser claiming and queue-capacity accounting exclude already saved/pending captures. An interrupted dispatch without a browser job receives a bounded incomplete record for the ordinary repair path.
+
+The UI helper compares complete profile paths, keeps auxiliary navigation bound to the original native window, stops on focus changes, and does not retry fatal binding errors. Clipboard restoration requires a sentinel or verified capture plus an atomic sequence check under the Windows clipboard lock. Copy-visible but unstable responses and restarted generations still expire at the original generation deadline.
+
+Regressions exercise browser acceptance/crash ordering, missing state files, A01/A02 handoffs through actual feed processing, harvest-before-reconcile, late capture storage/retry, cached browser claims/capacity, full-path profile mismatches, focus changes, foreign/empty/image clipboard updates, clipboard restoration races, and capture/recovery deadlines. These fixtures use no live browser or real clipboard changes. No paid calls, research-result changes, commits or pushes were made.
+
+Live validation was deliberately not rerun. The stricter route rejects a separate-window redirect for auxiliary tabs; installed-app compatibility remains unverified live, and the backup stays experimental and supervised-only.
+
+Final verification: `python -B cr.py selftest` ran **540 cases: 528 passed, 12 skipped, no failures** in 371.786 seconds. The live browser/UIA cases remain skipped. Focused adapter/helper, driver, onramp, relay and Node queue fixtures passed. All **22 protected-file hashes** match. Python parsing, PowerShell helper compilation/self-test, JavaScript syntax and `git diff --check` passed. Artifacts: `.tmp/chrome-app-final-fixes-20261201/selftest.out.log`, `selftest.err.log`, `focused.out.log`, `focused.err.log`, `preservation.json`, and the repair-only diffs in that directory. No browser was launched, no real clipboard was changed, and no paid API call, commit or push was made for this repair pass.

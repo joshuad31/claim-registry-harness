@@ -451,3 +451,33 @@ User policy: Claude/Anthropic agents must not edit this repository or receive de
 New guards reject incomplete or contradictory fresh API requirement contracts, including missing OR structure and explicit disclaimers mislabeled as requirements, after one bounded revision. Failed/budget/waiting reruns invalidate downstream artifacts before replacing inputs; stale-only resumes explain the required rerun rather than starting paid work. Failed legacy quotation checks block fresh evidence processing. Report-only inspection quarantines unverifiable quotations and makes unknown matching work explicit. cr selftest now imports io correctly. The original 409-test result belongs to the Documents source; use the integration validation record for this checkout.
 
 Final integration acceptance: **458 tests, one skipped, OK** through the repaired cr selftest entry point. A missing-source forensic verification regression found in the first full run was corrected and the entire suite rerun. The real archived A2 replay shows R3 NOT JUDGED (0/113 decided), quarantines all 40 failed quotations, and makes no model call. The exact 22 protected-file hashes match. See docs/INTEGRATION-2026-12-01.md for artifacts and limits; the incomplete paid pilot was not silently rerun.
+
+## 25. Opt-in Chrome-app backup transport (2026-12-01)
+
+An alternate Windows-only NotebookLM transport now operates through the installed Gemini Notebook app in Chrome Profile 11 using native Windows UI Automation. Playwright remains the default. Selection is explicit through `transport: "chrome_app"` in the quest/project configuration or `cr quest --transport chrome_app`.
+
+The backup is single-lane, uses the same queue/answer/relay contracts, preserves the 720-second generation allowance, verifies full-query readback and exact user-turn identity, requires the response Copy control plus stable text, and captures through that response's Copy control. Shared `transport-owner.json` ownership prevents concurrent primary/backup submission. Startup handoff preserves existing answers and records uncertain primary attempts as `INCOMPLETE` rather than resubmitting them.
+
+See `docs/NOTEBOOKLM-CHROME-APP-BACKUP-2026-12-01.md` for configuration, recovery, diagnostics and limitations. A live Profile 11 test completed one valid 900-word query in 90.7 seconds and saved a 10,313-character `COMPLETE` record with the correct user turn and requested source. This is a transport smoke test, not sustained-throughput or scientific-quality evidence.
+
+## 26. Chrome-app independent-review repairs (2026-12-01)
+
+The eight independently reproduced backup defects have been repaired and promoted to regressions: lifetime OS-lock ownership with token checks; a shared QID+attempt journal and reconciliation in both transport directions; clipboard sentinel/replacement/content provenance and non-destructive restore; native window-handle binding plus exact `chrome://version` profile-path verification; restart recovery using the original submission deadline and stability checks; response-boundary-limited Copy lookup; bounded UI errors with STOP/timeout completion; and quest-local `chrome_app` configuration merging on resume.
+
+Post-review focused validation: **54 tests passed, 2 skipped**; the skips are the opt-in live UI Automation checks, and the PowerShell helper self-test passed. Final `python -B cr.py selftest`: **526 tests run, 12 skipped, no failures** in 385.885 seconds. All **22 protected hashes** match. Logs: `.tmp/chrome-app-review-repairs-selftest-final3.out.log`, `.err.log`, and `.tmp/chrome-app-review-repairs-hashes.log`.
+
+The backup remains experimental and supervised-only. The earlier live smoke predates these repairs. Final live Chrome revalidation was not rerun after the repairs because the researcher asked that no further primary-profile Chrome automation be performed. Offline regressions and the PowerShell helper self-test cover the repaired paths; they do not replace a new supervised live run.
+
+Operational incident note: a manual PowerShell `Start-Process -ArgumentList` check failed to quote `Profile 11`, so Chrome opened test tabs in the primary profile. The 12 test tabs created by that mistake were closed, the test window was closed, and no other Chrome window or tab was closed. Do not repeat manual profile launches with unquoted argument arrays. The production Python launcher passes a structured argument list and is not affected by that PowerShell quoting behavior.
+
+## 27. Follow-up backup repairs (2026-12-01)
+
+The independent follow-up found six remaining defects after the first repair pass. The primary now journals before browser dispatch, excludes saved attempts at the feed boundary even without `driver-state.json`, pauses cached claims during startup, and harvests pending captures before terminal handoff reconciliation. Cached browser jobs honor saved/pending acknowledgements without occupying queue slots. Interrupted dispatch intent with no browser job becomes an explicit incomplete attempt instead of a stuck queue.
+
+Conflicting late captures are retained under `answers/late-captures/json/` before browser acknowledgement; the original answer remains immutable and the journal/log point to the archived body for explicit review. Neither relay nor importer silently selects those conflicts. The backup cannot automatically read pending browser storage in the other profile, so a crash handoff can remain uncertain.
+
+The helper compares complete profile paths, checks focus around each startup navigation step, and never adopts an unexpected foreground handle. A binding failure is fatal instead of retried. Clipboard restoration is restricted to adapter-owned values, with the sequence check/replacement performed under the clipboard lock. Foreign text, empty/image updates and restoration races have offline regressions. Generation deadlines now cover unstable Copy-visible answers and restart recovery too.
+
+No further live Chrome automation or paid call was made. These repairs have offline validation only; the backup remains experimental and supervised-only. Startup now stops if Chrome redirects an auxiliary tab to a separate window. This stricter installed-app route still needs explicit live validation before claiming functional readiness. See the final validation entry in `docs/INTEGRATION-2026-12-01.md` and `.tmp/chrome-app-final-fixes-20261201/` for logs and repair-only diffs.
+
+Final offline suite: **540 cases, 528 passed, 12 live browser/UIA skips, no failures** (371.786 seconds). All 22 protected hashes match. Syntax, helper self-tests and focused regressions passed; no browser launch, real clipboard change, paid call, commit or push was made.

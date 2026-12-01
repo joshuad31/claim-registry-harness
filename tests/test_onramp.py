@@ -55,6 +55,21 @@ class OnrampTest(unittest.TestCase):
         self.assertTrue(blocks["openai"]["api_key_file"].endswith(".txt"))
         self.assertNotIn("sk-test", str(blocks))                      # the key itself is never copied
 
+    def test_resume_transport_merge_preserves_quest_local_chrome_app_settings(self):
+        quest = {"transport": "playwright", "chrome_app": {
+            "window_title": "Quest notebook", "answer_stable_seconds": 9}}
+        merged = onramp.merge_transport_config(quest, {"chrome_app": {}}, "chrome_app")
+        self.assertEqual(merged["transport"], "chrome_app")
+        self.assertEqual(merged["chrome_app"]["window_title"], "Quest notebook")
+        self.assertEqual(merged["chrome_app"]["answer_stable_seconds"], 9)
+        merged = onramp.merge_transport_config(merged, {"chrome_app": {"profile_directory": "Profile 11"}},
+                                               "chrome_app")
+        self.assertEqual(merged["chrome_app"]["profile_directory"], "Profile 11")
+        self.assertEqual(merged["chrome_app"]["window_title"], "Quest notebook")
+        returned = onramp.merge_transport_config(merged, {}, "playwright")
+        self.assertEqual(returned["transport"], "playwright")
+        self.assertEqual(returned["chrome_app"]["window_title"], "Quest notebook")
+
     def test_model_pick_prefers_listed_models(self):
         self.assertEqual(onramp.pick_model("openai", ["gpt-4o", "gpt-5.2", "gpt-5.5"]), "gpt-5.2")
         self.assertEqual(onramp.pick_model("deepseek", ["deepseek-reasoner", "deepseek-chat"]), "deepseek-chat")

@@ -671,6 +671,8 @@ def main(argv=None) -> int:
     s.add_argument("--hours", default="3", help="time limit in hours (default 3)")
     s.add_argument("--max-questions", dest="max_questions", default="400")
     s.add_argument("--profile", help="Chrome profile folder the driver signs in with")
+    s.add_argument("--transport", choices=("playwright", "chrome_app"),
+                   help="NotebookLM transport (default: playwright; chrome_app is the opt-in Windows backup)")
     s.add_argument("--no-driver", dest="no_driver", action="store_true",
                    help="do not start the NotebookLM driver (it is already running on this quest folder)")
     s.add_argument("--then-run", dest="then_run", action="store_true",
