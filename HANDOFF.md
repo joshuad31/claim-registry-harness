@@ -440,3 +440,14 @@ Josh's Ezekiel4617 run (`RUN-EZEKIEL4617-QUEST-20261117T082550Z`) died in `crux`
 **Open on this run.** (1) `assess` does not retry when the reply lacks its allocation block; it saved the malformed reply and the stage ended `done`. A one-call retry that bypasses the cache would have fixed A3 automatically — worth building, with a fake-model test. (2) Step 4 of the handover (three unit overrides on a fork) was not run: it changes A3's coverage and is the researcher's decision. (3) The per-axis report summaries for A1/A2 reused cached calls when only A3 changed, which is why the A3 report is the only one refreshed with the new vector.
 
 
+
+
+## 24. Reviewed repair integration (2026-12-01)
+
+The Documents repair source has been integrated into this canonical Desktop checkout. See docs/INTEGRATION-2026-12-01.md for scope, recovery copy, preservation checks and final validation. This supersedes the open-code-work notes in section 23 where applicable; historical run artifacts and conclusions were not rewritten.
+
+User policy: Claude/Anthropic agents must not edit this repository or receive delegated edits. No live or paid model call was made for integration. ACH_Eval/spec prompts, gauge 64 and every supplied research-personality file remain protected. No budget was raised and no historical research project was changed.
+
+New guards reject incomplete or contradictory fresh API requirement contracts, including missing OR structure and explicit disclaimers mislabeled as requirements, after one bounded revision. Failed/budget/waiting reruns invalidate downstream artifacts before replacing inputs; stale-only resumes explain the required rerun rather than starting paid work. Failed legacy quotation checks block fresh evidence processing. Report-only inspection quarantines unverifiable quotations and makes unknown matching work explicit. cr selftest now imports io correctly. The original 409-test result belongs to the Documents source; use the integration validation record for this checkout.
+
+Final integration acceptance: **458 tests, one skipped, OK** through the repaired cr selftest entry point. A missing-source forensic verification regression found in the first full run was corrected and the entire suite rerun. The real archived A2 replay shows R3 NOT JUDGED (0/113 decided), quarantines all 40 failed quotations, and makes no model call. The exact 22 protected-file hashes match. See docs/INTEGRATION-2026-12-01.md for artifacts and limits; the incomplete paid pilot was not silently rerun.

@@ -1,0 +1,63 @@
+# Repair integration — December 1, 2026
+
+The reviewed repair source from `C:\Users\joshu\Documents\claim registry\claim-registry-harness` has been integrated into the Desktop repository. The 47 paths in its CHANGED-FILES inventory matched the preserved baseline in the Desktop checkout before integration; no existing local code edits needed to be overwritten or discarded.
+
+Recovery copy: [Desktop source before integration](<C:/Users/joshu/Desktop/FINAL SPECIFICATION DOCUMENTS/ChatGPT output/Integration-2026-12-01/desktop-source-before-integration.zip>). The companion integration manifest records the imported paths and protected-content hashes.
+
+## Imported repairs
+
+- Meaning-changing quotation substitutions and unsafe quotation assembly are rejected.
+- Requirements have explicit slots, alternative leaves, compiler provenance and unresolved states; coverage and crux use the same structure.
+- Arrangement search checks internal incompatibilities and shared-witness rollback against an exhaustive oracle.
+- API FRD validation requires the protected-property semantic contract. Transcoding has a separate blind conformance reviewer.
+- Matching reuse depends on semantic inputs and model/prompt settings, rather than leaf text alone.
+- Malformed assessments have bounded fresh recovery. Failed calls stop downstream processing instead of reporting successful completion.
+- Stable axis identities and per-axis reruns preserve the meaning of saved records.
+- Reading packets present quotations, qualifications, objections and gaps; complete coverage is not a claim that a hypothesis is true.
+
+See [the imported repair record](FIXES-2026-12-01.md) for the prior implementation and pilot history. Its test totals and live-pilot findings describe the Documents working copy, not a newly paid run of this integration.
+
+## Remaining review gaps addressed in this integration
+
+Fresh model-written requirements must supply their Boolean/grouping/provenance contract. Invalid or contradictory compilation receives a bounded revision and then stops for review, rather than silently inventing mandatory slots. Legacy saved units and the deterministic local engine remain readable. This is a structural and targeted semantic guard; it does not prove every interpretation supplied by a model.
+
+Downstream outputs are invalidated before a rerun can replace upstream artifacts. Errors, budget stops and pending work therefore leave old reports visibly stale. A plain resume must not silently spend money redoing all stale work or present it as current completion.
+
+Explicit downstream requests also check their prerequisites. A paid assessment cannot be made current by skipping stale coverage/crux inputs. Deterministic report-only inspection remains available but retains stale labels and suppresses current scores and complete-reading claims when its prerequisites are stale.
+
+Reading products distinguish incomplete judgments from evaluated gaps. Missing both passes, one-pass-only results, review records and excluded quotations are reported explicitly. A lack of confirmed support in evaluated records is not a claim that the corpus contains no support.
+
+Previously saved quotation-verification flags are not enough to admit legacy evidence under the stricter checker. Current checks gate fresh processing, and report-only inspection must quarantine failed quotations and disclose their effect on support and assessments. Historical FRDs, witness records, reports and rejected material are preserved rather than silently rewritten.
+
+The documented `cr selftest` entry point is repaired. macOS AppleDouble files are ignored; the malformed template-write junk files from the Documents folder were not imported.
+
+Historical verification checks saved certificates against saved judgments independently of source availability. Missing third-party sources remain an explicit verification limitation; present sources with failed quotation checks still fail verification. This audit-only view cannot admit unverified evidence into new matching or reading products.
+
+Effective API generation settings and endpoint identity belong in the global response-cache key as well as in matching reuse. Old cache files are preserved. A record whose settings cannot establish the current request's identity must be a cache miss, not an excuse to reuse an answer from another configuration. Explicit reruns can consequently need fresh paid calls; inspect the recorded work and budget before authorizing them.
+
+## Preserved commitments
+
+- ACH_Eval and the other files under `claimreg/prompts/spec/` are protected by before/after hashes. The 64-unit gauge is unchanged.
+- The complete standing personality and supplied research memories are preserved.
+- No historical research project was edited, no model budget was raised, and no live or paid model call was made for this integration.
+- Repository instructions prohibit Claude/Anthropic agents from editing or receiving delegated edits. This records the user's repository policy; it does not change Windows access permissions or remove generic provider support from the research engine.
+- The existing DeepSeek preset remains the host adapter. Engine fixes live in this repository and do not require repackaging an unchanged preset.
+
+## Validation and practical limit
+
+The final integration test results are recorded below after execution. A successful offline regression suite is necessary implementation evidence, not a new scientific validation of the archived LEVO or Ezekiel conclusions.
+
+The earlier paid A2 pilot stopped with incomplete matching and failed legacy quotation records. Do not present its zero crux count as a scientific negative result. Repair or regenerate its failed records on an explicit successor run before authorizing new paid work. A new, adequately budgeted, complete model-driven investigation and any direct NotebookLM comparison remain separate research work; they were not silently launched by integrating these repairs.
+
+Use this Desktop checkout for subsequent commands. Existing long-running Python processes do not hot-reload source changes; stop/resume them deliberately through the normal saved-state workflow rather than silently restarting live research. No running research process was stopped or relaunched by this integration.
+
+## Final acceptance results
+
+- `python -B cr.py selftest`: **458 tests, one skipped, OK** in the final run. The earlier 456-test run exposed one missing-source forensic-verification regression; that was repaired and two regression checks added before this clean full rerun.
+- Current quotation audit on the actual archived A2 pilot: 344 retained FRDs checked; all 40 known quotation failures identified; no failed quotation offered as verified support or objection. The original pilot packet was not modified.
+- Actual R3 now reads **NOT JUDGED**: 0 decided of 113 historical selected pairs; 99 missing both passes and 14 one-pass-only. Fifteen selected pairs also fail quotation checks (overlapping categories); 190 additional current eligible pairs were not selected. The selected plan is not an exhaustive corpus search.
+- Fresh matching is blocked before model calls on those failed records. Offline replay used zero model calls.
+- Final reading HTML script passed `node --check`. All 22 protected specification/personality files still match their pre-integration hashes.
+- `git diff --check` passed. No commits, pushes, live model calls, budget increases or historical research-project edits were made.
+
+Final suite log: `../../ChatGPT output/Integration-2026-12-01/integration-selftest-final-2026-12-01.log` from this document directory. Scratch evidence: `.tmp/reader-legacy-validation/` in the Desktop checkout.

@@ -79,6 +79,21 @@ class WorkedExampleTest(unittest.TestCase):
     def test_verify_run_is_clean(self):
         v = verify_run(self.proj, "RUN-WORKED-T")
         self.assertTrue(v["ok"], v["problems"])
+        # A present source with a genuinely changed quote is a fidelity error, not
+        # a false structural certificate failure or a missing-source warning.
+        retained = self.ctx.load("frds", "05_validated/retained-frds.json")
+        source = self.proj / "01_CORPUS" / "source-files" / retained[0]["source_file"]
+        before = source.read_bytes()
+        try:
+            source.write_text("# Replaced source\nNo saved quotation appears in this unrelated replacement.\n", encoding="utf-8")
+            bad = verify_run(self.proj, "RUN-WORKED-T")
+            self.assertFalse(bad["ok"])
+            self.assertTrue(bad["checks"]["frd_quotes"]["not_found"])
+            self.assertEqual(bad["checks"]["frd_quotes"]["unverifiable_sources_missing"], [])
+            self.assertEqual(bad["checks"]["coverage_sets"]["issues"], [])
+            self.assertEqual(bad["checks"]["crux"]["issues"], [])
+        finally:
+            source.write_bytes(before)
 
     def test_verify_distinguishes_missing_sources_from_bad_quotes(self):
         """A published clone may not carry the third-party corpus.

@@ -64,7 +64,11 @@ def verify_run(project_dir: Path, run_id: str | None = None) -> dict:
     out["checks"]["witnesses"] = {"released": len(ws), "over_ceiling": over, "released_without_pass": notpass}
     problems += [f"witness over ceiling: {x}" for x in over] + [f"released without PASS: {x}" for x in notpass]
     # 4. coverage sets: completeness and deletion-minimality, recomputed from the relations
-    rel = relations_index(ctx)
+    # Structural verification asks whether the saved coverage/crux certificates follow
+    # the saved matching judgments.  Fresh processing uses the default quarantined
+    # view.  Here quotation fidelity is independently checked above: missing sources
+    # are unverifiable warnings, while present sources with bad quotes are errors.
+    rel = relations_index(ctx, audit_recorded=True)
     units = ctx.load("matching", "01_hypothesis-units/units.json", default=[]) or []
     groups = ctx.load("matching", "03_match-records/joint-groups.json", default=[]) or []
     from .joint import incompatibility_records
@@ -105,6 +109,7 @@ def verify_run(project_dir: Path, run_id: str | None = None) -> dict:
             if pb.options.get(u):
                 set_issues.append(f"{hid}: {u} reported uncovered but has options")
     out["checks"]["coverage_sets"] = {"sets": n_sets, "assumption_sets": assumption_sets,
+                                      "verification_basis": "historical recorded relations; source fidelity checked separately",
                                       "issues": set_issues}
     problems += set_issues
     # 5. crux candidates
