@@ -76,3 +76,24 @@ Fresh API compilations now receive an independent `unit_reviewer` conformance re
 A non-PASS, missing, malformed or uncertain review permits one bounded compiler correction and one re-review. A second non-PASS stops the units stage, saves the review and reasoning in `01_hypothesis-units/compilation.json`, deactivates the proposed units, and prevents matching. The requirements view displays the final reviewer reasoning and issues. The reviewer follows `unit_deriver` routing unless explicitly routed separately.
 
 Focused compiler/review/pipeline regression suite: **61 tests passed**. Full `python -B cr.py selftest`: **471 tests passed, 1 skipped** in 366.317 seconds. All 22 protected specification/personality hashes remain unchanged. No paid model calls were made.
+
+## Compiler approval covers the final effective requirements
+
+Two approval-integrity defects found by offline probes were repaired on 2026-12-01.
+
+- Semantic normalization now runs before conformance review. The reviewer receives the exact effective units that matching and coverage will consume: final text and type, mandatory versus optional status, activity and exclusion reason, constraint kind, quotation check, derivation metadata, required slots and alternative leaves. Raw compiler output remains available as provenance.
+- Initial and corrected compilations use the same preparation path. A corrected proposal is prepared before its one bounded re-review. A content fingerprint records the approved effective representation; a post-PASS semantic change invalidates approval rather than silently carrying it forward.
+- The verdict-sized safeguard remains active, but a narrowly attributed substantive `ABSENCE` claim such as a named passage stating that evidence is absent is no longer misclassified as a verdict about the whole evidence base. An attributed verdict mislabeled as `ABSENCE` is still demoted.
+- Review verdicts, protected-property values and issue-property names now require exact permitted enum values after only case, surrounding-whitespace and matching Markdown-wrapper normalization. Mixed or template labels such as `PASS / UNSURE`, `PASS | REVISE | UNSURE` and `SAME / CHANGED` are invalid. Parser problems name the field, permitted values and received value; the original response text is retained for audit.
+- Ambiguous or malformed reviews enter the existing one-correction/one-re-review path. Persistent failure still saves diagnostics, deactivates proposed units and prevents matching.
+
+Regression coverage includes the reproduced two-slot absence/hereditary-possession case, reviewer visibility of final demotion and activity, corrected-proposal re-review, exact-label positive and negative cases, contradictory PASS output, preserved AND/OR, boundary, absence and evaluative cases, and fail-closed unresolved review.
+
+Validation after the final edits:
+
+- Focused compiler/review/requirements/pipeline suite: **72 tests passed**.
+- Full `python -B cr.py selftest`: **481 tests passed, 1 skipped** in 355.178 seconds.
+- All **22 protected specification/personality hashes** match the established preservation manifest.
+- `git diff --check` passed. No paid model calls, commits, pushes, budget changes or historical research-project edits were made.
+
+Final selftest logs: `.tmp/compiler-effective-selftest-final-20261201.out.log` and `.tmp/compiler-effective-selftest-final-20261201.err.log` in this checkout.

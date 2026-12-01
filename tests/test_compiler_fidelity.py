@@ -1,5 +1,6 @@
 """Fresh compiler output must not silently invent grouping or require disclaimers."""
 from copy import deepcopy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -46,7 +47,7 @@ def review_issue(prop, problem, correction, hid="A1-H1", verdict="REVISE"):
 
 class CompilerFidelityTest(unittest.TestCase):
     def context(self, statement, responses, api=True, finding_sized=True, reviews=None):
-        self.saved, self.calls = {}, []
+        self.saved, self.calls, self.rendered = {}, [], []
         values = list(responses)
         review_values = list(reviews) if reviews is not None else []
 
@@ -68,9 +69,13 @@ class CompilerFidelityTest(unittest.TestCase):
                                                                   "statement": statement}]}]},
             cfg={"units": {"finding_sized": finding_sized}},
             p=lambda *args: Path("__compiler_fixture_has_no_header__"),
-            prompts=SimpleNamespace(render=lambda *a, **kw: ("system", kw.get("REVISION_NOTE", ""), None)),
+            prompts=SimpleNamespace(render=lambda *a, **kw: (
+                "system", kw.get("COMPILATION_JSON", kw.get("REVISION_NOTE", "")), None)),
             llm=SimpleNamespace(call_many=answer, is_api_role=lambda role: api),
             save=lambda kind, rel, data, *args: self.saved.update({rel: deepcopy(data)}))
+
+    def reviewer_payloads(self):
+        return [json.loads(r.user) for r in self.calls if r.role == "unit_reviewer"]
 
     def assert_review(self, statement, data, phrase):
         ctx = self.context(statement, [data])
@@ -137,6 +142,11 @@ class CompilerFidelityTest(unittest.TestCase):
         self.assertEqual(record["final"]["verdict"], "PASS")
         self.assertEqual([r.role for r in self.calls],
                          ["unit_deriver", "unit_reviewer", "unit_deriver", "unit_reviewer"])
+        corrected_payload = self.reviewer_payloads()[1]
+        self.assertEqual(list(corrected_payload["computed_slots"]), ["choice"])
+        self.assertEqual(len(corrected_payload["computed_slots"]["choice"]), 2)
+        self.assertTrue(all(u["mandatory"] and u["active"] and u["slot_op"] == "ANY_OF"
+                            for u in corrected_payload["effective_units"]))
 
     def test_semantic_review_stops_persistent_negation_and_modality_change(self):
         text = "The prince must not seize the people's inherited land."
@@ -163,6 +173,24 @@ class CompilerFidelityTest(unittest.TestCase):
         self.assertEqual(record["status"], "REVIEW_REQUIRED")
         self.assertTrue(record["final"]["problems"])
         self.assertEqual(len([r for r in self.calls if r.role == "unit_reviewer"]), 2)
+
+    def test_ambiguous_pass_labels_enter_bounded_correction_then_fail_closed(self):
+        good = payload([leaf("R1", "Route A operates.", OR_TEXT, "choice"),
+                        leaf("R2", "Route B operates.", OR_TEXT, "choice")], "ANY_OF")
+        ambiguous = review_pass()
+        ambiguous["verdict"] = "PASS / UNSURE"
+        ambiguous["protected_properties"]["negation"] = "SAME / CHANGED"
+        with self.assertRaisesRegex(RuntimeError, "conformance review failed"):
+            derive_units(self.context(OR_TEXT, [good, good], reviews=[ambiguous, ambiguous]))
+        record = self.saved["01_hypothesis-units/compilation.json"]["A1-H1"]["conformance_review"]
+        self.assertEqual(record["status"], "REVIEW_REQUIRED")
+        self.assertTrue(any("verdict must be exactly one of" in p for p in record["final"]["problems"]))
+        self.assertTrue(any("protected property negation must be exactly one of" in p
+                            for p in record["final"]["problems"]))
+        self.assertEqual(len([r for r in self.calls if r.role == "unit_reviewer"]), 2)
+        self.assertFalse(any(u["active"] for u in self.saved["coverage-units.json"]))
+        self.assertTrue(all("compiler conformance review failed" in u["inactive_reason"]
+                            for u in self.saved["coverage-units.json"]))
 
     def test_any_of_with_distinct_slots_is_rejected(self):
         data = payload([leaf("R1", "Route A operates.", OR_TEXT),
@@ -191,6 +219,52 @@ class CompilerFidelityTest(unittest.TestCase):
                                           "unit_codes": ["R2", "R3"], "note": "B and C are alternatives."})
         derive_units(self.context(text, [data]))
         self.assertEqual(list(slot_map(self.saved["coverage-units.json"])), ["R1", "choice"])
+
+    def test_reviewer_sees_final_demotion_activity_and_slots(self):
+        text = "The available evidence supports a coherent causal explanation."
+        data = payload([leaf("R1", text, text)])
+        summary = derive_units(self.context(text, [data, data]))
+        proposal = self.reviewer_payloads()[0]
+        self.assertEqual(proposal["computed_slots"], {})
+        self.assertEqual(len(proposal["effective_units"]), 1)
+        effective = proposal["effective_units"][0]
+        self.assertEqual(effective["type"], "EVALUATIVE_JUDGMENT")
+        self.assertEqual(effective["derived_type"], "REQUIRED_SUPPORT")
+        self.assertFalse(effective["active"])
+        self.assertFalse(effective["mandatory"])
+        self.assertIn("verdict-sized", effective["inactive_reason"])
+        self.assertEqual(summary["verdict_sized_demoted"], 1)
+        self.assertEqual(self.saved["coverage-units.json"][0]["type"], "EVALUATIVE_JUDGMENT")
+
+    def test_attributed_absence_and_hereditary_possession_remain_two_approved_slots(self):
+        absence = "The passage states that evidence is absent for a royal right to confiscate household land."
+        possession = "Households retain hereditary possession."
+        text = absence + " " + possession
+        data = {"units": [leaf("R1", absence, absence, form="ABSENCE", sentence_number=1),
+                          leaf("R2", possession, possession, sentence_number=2)],
+                "sentence_readings": [
+                    {"sentence_number": 1, "reading": "SINGLE", "unit_codes": ["R1"],
+                     "note": "The passage's substantive absence is one requirement."},
+                    {"sentence_number": 2, "reading": "SINGLE", "unit_codes": ["R2"],
+                     "note": "Hereditary possession is a separate requirement."}]}
+        summary = derive_units(self.context(text, [data]))
+        proposal = self.reviewer_payloads()[0]
+        self.assertEqual(list(proposal["computed_slots"]), ["R1", "R2"])
+        self.assertTrue(all(u["type"] == "REQUIRED_SUPPORT" and u["active"] and u["mandatory"]
+                            for u in proposal["effective_units"]))
+        self.assertEqual(proposal["effective_units"][0]["form"], "ABSENCE")
+        self.assertEqual(summary["verdict_sized_demoted"], 0)
+        self.assertEqual(len(slot_map(self.saved["coverage-units.json"])), 2)
+        record = self.saved["01_hypothesis-units/compilation.json"]["A1-H1"]["conformance_review"]
+        self.assertEqual(record["status"], "PASS")
+        self.assertEqual(len(record["effective_fingerprint"]), 64)
+
+    def test_absence_form_does_not_disable_verdict_safeguard_for_attributed_verdict(self):
+        text = "The passage states that available evidence supports a coherent causal explanation."
+        data = payload([leaf("R1", text, text, form="ABSENCE")])
+        summary = derive_units(self.context(text, [data, data]))
+        self.assertEqual(summary["verdict_sized_demoted"], 1)
+        self.assertEqual(self.saved["coverage-units.json"][0]["type"], "EVALUATIVE_JUDGMENT")
 
     def test_substantive_absence_claim_remains_required(self):
         text = "The text does not state a general household reversion rule."

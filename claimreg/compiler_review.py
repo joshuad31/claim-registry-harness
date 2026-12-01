@@ -21,12 +21,28 @@ PROPERTY_VERDICTS = ("SAME", "CHANGED", "UNSURE")
 
 
 def _label(value, allowed) -> str:
-    label = re.sub(r"[`*_]+", "", str(value or "")).strip().upper()
+    """Return an exact permitted enum after formatting-only normalization.
+
+    Case, surrounding whitespace and matching Markdown emphasis/backtick wrappers are harmless.
+    Nothing after the enum is ignored: qualified approvals, template alternatives and mixed values
+    such as ``PASS / UNSURE`` are invalid rather than being interpreted as approval.
+    """
+    if not isinstance(value, str):
+        return ""
+    label = value.strip()
+    while len(label) >= 2 and label[0] in "`*_" and label[-1] == label[0]:
+        label = label[1:-1].strip()
+    label = re.sub(r"\s+", " ", label)
+    folded = label.casefold()
     for candidate in allowed:
-        if label == candidate or (label.startswith(candidate) and
-                                  (len(label) == len(candidate) or not label[len(candidate)].isalnum())):
+        if folded == candidate.casefold():
             return candidate
     return ""
+
+
+def _label_problem(field: str, value, allowed) -> str:
+    shown = repr(value)
+    return f"{field} must be exactly one of {', '.join(allowed)}; got {shown}"
 
 
 def parse_review(res, hypothesis_id: str) -> dict:
@@ -37,7 +53,7 @@ def parse_review(res, hypothesis_id: str) -> dict:
         problems.append(f"hypothesis_id must be {hypothesis_id!r}")
     verdict = _label(data.get("verdict"), VERDICTS)
     if not verdict:
-        problems.append("missing or invalid verdict")
+        problems.append(_label_problem("verdict", data.get("verdict"), VERDICTS))
     raw_props = data.get("protected_properties")
     props = {}
     if not isinstance(raw_props, dict):
@@ -46,7 +62,7 @@ def parse_review(res, hypothesis_id: str) -> dict:
         for key in PROTECTED_PROPERTIES:
             props[key] = _label(raw_props.get(key), PROPERTY_VERDICTS)
             if not props[key]:
-                problems.append(f"missing or invalid protected property: {key}")
+                problems.append(_label_problem(f"protected property {key}", raw_props.get(key), PROPERTY_VERDICTS))
     raw_issues = data.get("issues")
     issues = []
     if not isinstance(raw_issues, list):
@@ -59,7 +75,7 @@ def parse_review(res, hypothesis_id: str) -> dict:
             prop = _label(row.get("property"), PROTECTED_PROPERTIES)
             codes = row.get("unit_codes")
             if not prop:
-                problems.append(f"issue {n}: missing or invalid property")
+                problems.append(_label_problem(f"issue {n} property", row.get("property"), PROTECTED_PROPERTIES))
             if not isinstance(codes, list) or any(not isinstance(c, str) or not c.strip() for c in codes):
                 problems.append(f"issue {n}: unit_codes must be an array of strings")
                 codes = []
@@ -90,6 +106,7 @@ def parse_review(res, hypothesis_id: str) -> dict:
         "model": getattr(res, "model", "") if res is not None else "",
         "parse_error": getattr(res, "parse_error", "") if res is not None else "no response",
         "raw": data,
+        "raw_text": getattr(res, "text", "") if res is not None else "",
     }
 
 

@@ -10,13 +10,14 @@ unanchored unit may introduce a commitment the human never approved.
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 
 from .compiler_review import correction_note, review_many
 from .corpus import find_quote
 from .header import all_hypotheses, hypothesis_text
 from .llm.base import LLMRequest
 from .llm.jsonparse import as_list
-from .util import read_text, truncate_words
+from .util import canonical_json, read_text, sha256_text, truncate_words
 
 TYPES = ("REQUIRED_SUPPORT", "CONTEXTUAL_CONSTRAINT", "ADVERSE_TEST",
          "CORROBORATING_EXPECTATION", "EVALUATIVE_JUDGMENT")
@@ -124,6 +125,25 @@ def verdict_sized(text: str) -> str:
     """The phrase that marks ``text`` as a verdict about the evidence base, or ""."""
     m = _VERDICT.search(text or "")
     return m.group(0) if m else ""
+
+
+# An ABSENCE unit can faithfully report that a particular passage or text lacks something.  That
+# is a finding about the named text, not a verdict about the evidence base as a whole.  Keep this
+# exception narrow: the compiler must explicitly classify the unit as ABSENCE and attribute the
+# absence to a passage/text/document/source/record.  Other "evidence is absent" wording still
+# receives the ordinary verdict-sized safeguard.
+_ATTRIBUTED_ABSENCE = re.compile(
+    r"\b(?:passage|text|document|source|record)\b[^.!?]{0,80}\b"
+    r"(?:states?|says?|reports?|indicates?|records?|shows?|contains?)\b[^.!?]{0,100}\b"
+    r"(?:absent|missing|lacks?|no\s+(?:evidence|statement|mention|rule|right|provision|claim))\b",
+    re.I)
+
+
+def _unit_verdict_sized(u: dict) -> str:
+    text = str((u or {}).get("text") or "")
+    if (u or {}).get("form") == "ABSENCE" and _ATTRIBUTED_ABSENCE.search(text):
+        return ""
+    return verdict_sized(text)
 
 
 # A narrow guard for explicit limits on the hypothesis's commitments, not a general
@@ -284,6 +304,57 @@ def _parse_units(h: dict, res, anchor_text: str) -> list[dict]:
     return out
 
 
+def _compute_slot_metadata(units: list[dict]) -> None:
+    """Compute the Boolean metadata consumed by matching from the effective leaves."""
+    by_h: dict[str, list[dict]] = {}
+    for u in units:
+        if u.get("type") == "REQUIRED_SUPPORT":
+            by_h.setdefault(u.get("hypothesis_id"), []).append(u)
+    for mine in by_h.values():
+        slots = slot_map(mine)
+        for u in mine:
+            u["slot_op"] = "ANY_OF" if len(slots.get(slot_of(u), [])) > 1 else "SINGLE"
+        for u in mine:
+            if required_for_coverage(u):
+                u["slot_has_inactive_leaves"] = any(
+                    x.get("type") == "REQUIRED_SUPPORT" and slot_of(x) == slot_of(u)
+                    and x.get("required_for_coverage", True) and not x.get("active") for x in mine)
+
+
+def _prepare_effective_units(parsed: list[dict], lint: bool) -> tuple[list[dict], int]:
+    """Apply every meaning/eligibility normalization before conformance approval.
+
+    The returned records are the representation matching and coverage will consume.  Review may
+    add audit metadata later, but a PASS must never precede a later demotion, exclusion or grouping
+    change.  Structural/conformance failures are applied by the caller only after review, because
+    those failures are precisely what the review is deciding.
+    """
+    units = deepcopy(parsed)
+    demoted = 0
+    for u in units:
+        typ, qc = u["type"], u["quote_check"]
+        reason = ""
+        if lint and typ == "REQUIRED_SUPPORT" and _unit_verdict_sized(u):
+            u["derived_type"] = typ
+            typ = u["type"] = "EVALUATIVE_JUDGMENT"
+            reason = ("verdict-sized after one revision (\"" + _unit_verdict_sized(u) + "\"): recorded as an "
+                      "evaluative judgment; no single finding could establish it")
+            demoted += 1
+        active = typ in MATCHABLE and bool(qc.get("found"))
+        u["active"] = active
+        u["inactive_reason"] = ("" if active else reason or (
+            "evaluative judgment: reported, not matched" if typ == "EVALUATIVE_JUDGMENT"
+            else "source_quote not found verbatim in the frozen hypothesis/header text (unanchored)"))
+    _compute_slot_metadata(units)
+    return units, demoted
+
+
+def _effective_fingerprint(units: list[dict]) -> str:
+    """Content identity of the approved semantic representation (audit call keys excluded)."""
+    rows = [{k: deepcopy(v) for k, v in u.items() if k != "call_key"} for u in units]
+    return sha256_text(canonical_json(rows))
+
+
 def _problems(units: list[dict]) -> list[str]:
     """What a model-written unit list still gets wrong: verdict-sized required units and
     quotations that are not in the frozen text."""
@@ -291,7 +362,7 @@ def _problems(units: list[dict]) -> list[str]:
     for u in units:
         if u["type"] == "EVALUATIVE_JUDGMENT":
             continue
-        v = verdict_sized(u["text"]) if u["type"] == "REQUIRED_SUPPORT" else ""
+        v = _unit_verdict_sized(u) if u["type"] == "REQUIRED_SUPPORT" else ""
         if v:
             out.append(f"{u['unit_id'].split('-')[-1]} is verdict-sized (\"{v}\"): rewrite it as the finding-sized "
                        f"facts it rests on, or record it as EVALUATIVE_JUDGMENT.")
@@ -359,19 +430,36 @@ def derive_units(ctx) -> dict:
     contract_errors = {h["id"]: _contract_problems(final_res[h["id"]], per_h[h["id"]])
                        for h in hyps} if api else {}
 
-    def review_payload(h):
+    # Semantic normalization is part of the proposal, not a post-approval rewrite.  Prepare the
+    # exact effective units before the first review and prepare every corrected proposal the same
+    # way before its re-review.
+    prepared: dict[str, list[dict]] = {}
+    demoted_counts: dict[str, int] = {}
+    for h in hyps:
+        prepared[h["id"]], demoted_counts[h["id"]] = _prepare_effective_units(per_h[h["id"]], lint)
+    demoted = sum(demoted_counts.values())
+
+    def review_payload(h, effective):
         data = final_res[h["id"]].parsed if final_res[h["id"]] and isinstance(final_res[h["id"]].parsed, dict) else {}
-        mine = per_h[h["id"]]
+        reviewer_units = deepcopy(effective)
+        for u in reviewer_units:
+            u["mandatory"] = required_for_coverage(u)
         return {"hypothesis_text": hypothesis_text(h),
+                "effective_fingerprint": _effective_fingerprint(effective),
                 "payload": {"compiler_output": data,
+                            "effective_units": reviewer_units,
                             "computed_slots": {s: [u["unit_id"] for u in leaves]
-                                               for s, leaves in slot_map(mine).items()},
+                                               for s, leaves in slot_map(effective).items()},
+                            "optional_leaves": [u["unit_id"] for u in effective
+                                                if u.get("type") == "REQUIRED_SUPPORT"
+                                                and not required_for_coverage(u)],
                             "contract_problems": contract_errors.get(h["id"], [])}}
 
     review_records = {h["id"]: {"status": "NOT_RUN", "reason": "deterministic/local compiler"} for h in hyps}
     conformance_errors = {}
     if api and not any(contract_errors.values()):
-        payloads = {h["id"]: review_payload(h) for h in hyps}
+        payloads = {h["id"]: review_payload(h, prepared[h["id"]]) for h in hyps}
+        reviewed_payloads = dict(payloads)
         initial_reviews = review_many(ctx, hyps, payloads, defs)
         final_reviews = dict(initial_reviews)
         correction_reviews = {}
@@ -388,28 +476,39 @@ def derive_units(ctx) -> dict:
                 attempts[h["id"]].append({"kind": "conformance_correction", "call_key": getattr(res, "key", ""),
                                           "problems": second_problems})
                 if second and not second_problems:
+                    effective, count = _prepare_effective_units(second, lint)
                     per_h[h["id"]] = second
+                    prepared[h["id"]] = effective
+                    demoted_counts[h["id"]] = count
                     final_res[h["id"]] = res
                     corrected.append(h)
                     if h["id"] not in revised:
                         revised.append(h["id"])
+            demoted = sum(demoted_counts.values())
             if corrected:
-                payloads = {h["id"]: review_payload(h) for h in corrected}
+                payloads = {h["id"]: review_payload(h, prepared[h["id"]]) for h in corrected}
+                reviewed_payloads.update(payloads)
                 correction_reviews = review_many(ctx, corrected, payloads, defs,
                                                  note="RE-REVIEW AFTER ONE BOUNDED CORRECTION.")
                 final_reviews.update(correction_reviews)
         for h in hyps:
             hid = h["id"]
             final = final_reviews[hid]
+            approved_fingerprint = reviewed_payloads[hid]["effective_fingerprint"]
+            if final["passed"] and _effective_fingerprint(prepared[hid]) != approved_fingerprint:
+                final["passed"] = False
+                final["problems"].append("effective requirements changed after conformance approval")
+                conformance_errors[hid] = ["compiler conformance review failed: effective requirements changed after approval"]
             review_records[hid] = {
                 "status": "PASS" if final["passed"] else "REVIEW_REQUIRED",
+                "effective_fingerprint": approved_fingerprint,
                 "initial": initial_reviews[hid],
                 "correction": {"attempted": hid in correction_problems,
                                "compiler_problems": correction_problems.get(hid, []),
                                "review": correction_reviews.get(hid)},
                 "final": final,
             }
-            if not final["passed"]:
+            if not final["passed"] and hid not in conformance_errors:
                 detail = list(final.get("problems") or [])
                 if final.get("reasoning"):
                     detail.append(f"reviewer {final.get('verdict', 'INVALID')}: {final['reasoning']}")
@@ -423,42 +522,21 @@ def derive_units(ctx) -> dict:
             review_records[h["id"]] = {"status": "NOT_RUN", "reason": "structural compiler contract failed",
                                        "problems": contract_errors.get(h["id"], [])}
     units = []
-    demoted = 0
     for h in hyps:
-        for u in per_h[h["id"]]:
-            typ, qc = u["type"], u["quote_check"]
-            reason = ""
-            if lint and typ == "REQUIRED_SUPPORT" and verdict_sized(u["text"]):
-                # still a verdict after one revision: it stays visible but cannot be a coverage requirement
-                u["derived_type"] = typ
-                typ = u["type"] = "EVALUATIVE_JUDGMENT"
-                reason = ("verdict-sized after one revision (\"" + verdict_sized(u["text"]) + "\"): recorded as an "
-                          "evaluative judgment; no single finding could establish it")
-                demoted += 1
-            errors = contract_errors.get(h["id"], []) + conformance_errors.get(h["id"], [])
-            if errors:
+        hid = h["id"]
+        errors = contract_errors.get(hid, []) + conformance_errors.get(hid, [])
+        effective = deepcopy(prepared[hid])
+        if errors:
+            for u in effective:
                 u["compilation_issues"] = errors
-                if typ == "REQUIRED_SUPPORT":
+                if u.get("type") == "REQUIRED_SUPPORT":
                     u["grouping_unresolved"] = True
-                reason = "compiler output requires review: " + "; ".join(errors)
-            active = typ in MATCHABLE and qc["found"] and not errors
-            u["active"] = active
-            u["inactive_reason"] = ("" if active else reason or (
-                "evaluative judgment: reported, not matched" if typ == "EVALUATIVE_JUDGMENT"
-                else "source_quote not found verbatim in the frozen hypothesis/header text (unanchored)"))
-            units.append(u)
-    # Compute the Boolean structure from the leaves; never trust a model-declared slot_op.
-    for h in hyps:
-        mine = [u for u in units if u["hypothesis_id"] == h["id"] and u["type"] == "REQUIRED_SUPPORT"]
-        slots = slot_map(mine)
-        for u in mine:
-            u["slot_op"] = "ANY_OF" if len(slots.get(slot_of(u), [])) > 1 else "SINGLE"
-        # A failed required compilation leaves an obligation visible rather than silently withdrawing it.
-        for u in mine:
-            if required_for_coverage(u):
-                u["slot_has_inactive_leaves"] = any(
-                    x["type"] == "REQUIRED_SUPPORT" and slot_of(x) == slot_of(u)
-                    and x.get("required_for_coverage", True) and not x.get("active") for x in mine)
+                u["active"] = False
+                u["inactive_reason"] = "compiler output requires review: " + "; ".join(errors)
+            _compute_slot_metadata(effective)
+        # With no errors, ``effective`` is exactly the representation that received PASS.  Only
+        # audit records are added below; meaning, obligation, eligibility and grouping are frozen.
+        units.extend(effective)
     compilations = {}
     for h in hyps:
         res = final_res[h["id"]]
@@ -488,7 +566,8 @@ def derive_units(ctx) -> dict:
         by_h.setdefault(u["hypothesis_id"], {}).setdefault(u["type"], 0)
         by_h[u["hypothesis_id"]][u["type"]] += 1
     no_required = [h["id"] for h in hyps
-                   if not any(u["active"] and u["type"] == "REQUIRED_SUPPORT" for u in per_h[h["id"]])]
+                   if not any(u["active"] and u["type"] == "REQUIRED_SUPPORT"
+                              for u in units if u["hypothesis_id"] == h["id"])]
     return {"units": len(units), "active": sum(1 for u in units if u["active"]),
             "unanchored": sum(1 for u in units if u["type"] != "EVALUATIVE_JUDGMENT" and not u["active"]),
             "revised_hypotheses": revised, "verdict_sized_demoted": demoted,
